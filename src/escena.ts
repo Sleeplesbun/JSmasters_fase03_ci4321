@@ -1,13 +1,11 @@
 // src/escena.ts
-// Fase 2: Hovertank low-poly, paletas con V sobre textura neutra, 3 cámaras con C, HUD 2D
-// ortográfico con font mapping, obstáculos 3D texturizados con colisiones AABB, billboards
-// cilíndricos, skybox, música de fondo (M) y puntero láser balístico (L).
+// Fase 3: Sistema de partículas genérico estilo Shuriken con billboards esféricos (4 familias),
+// interpolaciones no lineales (Cubic, Elastic, Bounce, Back) y steering behaviors cinemáticos.
 
 import { mat4, vec3 } from 'gl-matrix';
 import { ATTRIB, createFixedFunction, LIGHTING, TEXTURE_2D } from './vendor/ff/ff';
 import { Geometry, buildPlane, buildBox, buildSphere, buildQuad, buildWedge, buildMuro } from './geometria';
 import { crearTexturaColor, cargarTextura, usarTextura } from './texturas';
-// Vite convierte cada import de imagen en su URL final (también funciona al hacer build)
 import urlSuelo from './assets/texturas/suelo.png';
 import urlMuro from './assets/texturas/muro.png';
 import urlCaja from './assets/texturas/caja.png';
@@ -24,6 +22,13 @@ import { TipoCamara, NOMBRE_CAMARA, siguienteCamara, calcularVistaCamara } from 
 import { AABB, crearAABB, colisionAABB, colisionEsferaAABB } from './colisiones';
 import { iniciarMusica, alternarMusica } from './audio';
 import { crearSistemaLaser } from './laser';
+import {
+  SistemaParticulas,
+  EmisorParticulas,
+  crearSpriteParticula,
+} from './particulas';
+import { easeOutCubic, easeOutElastic, easeOutBounce, easeOutBack, linear } from './easing';
+import { DronIA, actualizarSteeringDrones } from './steering';
 
 type ColorRGBA = [number, number, number, number];
 
@@ -94,14 +99,12 @@ function createVAO(gl: WebGL2RenderingContext, geom: Geometry) {
   const vao = gl.createVertexArray()!;
   gl.bindVertexArray(vao);
 
-  // Posiciones (x, y, z) → ATTRIB.POSITION
   const vBuffer = gl.createBuffer()!;
   gl.bindBuffer(gl.ARRAY_BUFFER, vBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, geom.vertices, gl.STATIC_DRAW);
   gl.enableVertexAttribArray(ATTRIB.POSITION);
   gl.vertexAttribPointer(ATTRIB.POSITION, 3, gl.FLOAT, false, 0, 0);
 
-  // Coordenadas de textura (s, t) → ATTRIB.UV. Van en un buffer aparte, sin intercalar.
   const uvBuffer = gl.createBuffer()!;
   gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, geom.uvs, gl.STATIC_DRAW);
@@ -123,27 +126,25 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
 
   const ff = createFixedFunction(gl, { debug: true });
   ff.disable(LIGHTING);
-    // Texturizado siempre activo: lo que no tenga imagen usa una textura blanca de 1×1
   ff.enable(TEXTURE_2D);
   const texturaBlanca = crearTexturaColor(gl);
-  
-  // Texturas del escenario. Suelo y muros se repiten en mosaico; las cajas usan la imagen entera.
+
   const texSuelo = cargarTextura(gl, urlSuelo, { repetir: true, mipmaps: true });
   const texMuro = cargarTextura(gl, urlMuro, { repetir: true, mipmaps: true });
   const texCaja = cargarTextura(gl, urlCaja, { mipmaps: true });
-  // Atlas de la fuente: NEAREST para que los glifos de pixel art se vean nítidos y sin
-  // mezclarse con la celda vecina. Sin repetición ni mipmaps.
   const texFuente = cargarTextura(gl, urlFuente, { filtro: gl.NEAREST });
-  // Sprites de los billboards: imágenes con fondo transparente (canal alfa)
   const texPalmera = cargarTextura(gl, urlPalmera, { mipmaps: true });
   const texArbusto = cargarTextura(gl, urlArbusto, { mipmaps: true });
-  // Skybox: una imagen para los 4 lados (empata en horizontal) y otra para la tapa de arriba
   const texCieloLados = cargarTextura(gl, urlCieloLados, { mipmaps: true });
   const texCieloArriba = cargarTextura(gl, urlCieloArriba, { mipmaps: true });
-  // Textura NEUTRA del tanque (escala de grises): el color lo pone la paleta, que cambia con V
   const texBlindaje = cargarTextura(gl, urlBlindaje, { mipmaps: true });
 
-  // Blanco: la FF calcula texel × color, así las texturas a color se ven tal cual
+  // Sprites procedurales para el sistema de partículas
+  const spriteChispa = crearSpriteParticula(gl, 'chispa');
+  const spriteHumo = crearSpriteParticula(gl, 'humo');
+  const spriteGota = crearSpriteParticula(gl, 'gota');
+  const spriteOrbe = crearSpriteParticula(gl, 'orbe');
+
   const BLANCO: ColorRGBA = [1, 1, 1, 1];
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.05, 0.06, 0.13, 1.0);
@@ -155,14 +156,11 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   const GRAVEDAD = 9.8;
   const FUERZAS = [0, 14, 19, 24];
   const PASO_FISICA = 1 / 120;
-
-  // Dimensiones de la caja AABB del tanque (base cuadrada para girar sin engancharse)
   const TANQUE_AABB_TAMANO: [number, number, number] = [3.6, 1.5, 3.6];
 
   // ─── Geometrías en la GPU ───────────────────────────────────────────
-  // 10 repeticiones en 80 unidades: cada baldosa de la cuadrícula de neón mide 8 × 8
   const planoGeom = buildPlane(MITAD_TERRENO * 2, MITAD_TERRENO * 2, 10);
-   const vaoSuelo = createVAO(gl, planoGeom);
+  const vaoSuelo = createVAO(gl, planoGeom);
 
   const cajaGeom = buildBox(1, 1, 1);
   const vaoCaja = createVAO(gl, cajaGeom);
@@ -176,7 +174,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   const quadGeom = buildQuad(1, 1);
   const vaoQuad = createVAO(gl, quadGeom);
 
-   function crearDibujador(
+  function crearDibujador(
     vao: WebGLVertexArrayObject,
     count: number,
     obtenerColor: () => ColorRGBA,
@@ -215,9 +213,16 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   let acumulador = 0;
   let reloj = 0;
 
+  // Estados de efectos no lineales y toggles de Fase 3
+  let tiempoRetrocesoCanon = 1; // 0..1 para easeOutElastic del cañón al disparar
+  let tiempoPopPuntaje = 1;     // 0..1 para easeOutBounce al anotar puntos
+  let tiempoTurboManual = 0;    // impulso manual de propulsores (tecla T)
+  let iaDronesActiva = true;    // toggle steering behaviors (tecla I)
+
   let indicePaleta = 0;
   let camaraActual: TipoCamara = 'TERCERA_PERSONA';
   const posCamara = vec3.create();
+  const posTanqueVec = vec3.create();
 
   const paletaActual = () => PALETAS_TANQUE[indicePaleta];
 
@@ -233,6 +238,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     v0: vec3.create(),
     t: 0,
     pos: vec3.create(),
+    velActual: vec3.create(),
   };
 
   // ─── Árbol de Escena 3D ─────────────────────────────────────────────
@@ -242,14 +248,13 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   const nodoSuelo = raiz.agregarHijo(new NodoEscena('suelo'));
   nodoSuelo.dibujar = crearDibujador(vaoSuelo, planoGeom.indices.length, () => BLANCO, texSuelo);
 
-  // 2. Obstáculos 3D (muros blindados indestructibles + cajas de carga destructibles)
+  // 2. Obstáculos 3D
   const configuracionObstaculos: {
     x: number;
     z: number;
     tamano: [number, number, number];
     destructible: boolean;
   }[] = [
-    // Muros tácticos indestructibles
     { x: -10, z: 5,   tamano: [8, 2.8, 1.8],  destructible: false },
     { x:  12, z: 4,   tamano: [1.8, 2.8, 9],  destructible: false },
     { x:   0, z: -8,  tamano: [10, 3.0, 2.0], destructible: false },
@@ -258,7 +263,6 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     { x: -16, z: 22,  tamano: [9, 2.6, 2.0],  destructible: false },
     { x:  18, z: 22,  tamano: [2.0, 2.6, 8],  destructible: false },
 
-    // Cajas de suministros destructibles con el proyectil (+50 pts)
     { x:  -5, z: 5,   tamano: [2.4, 2.4, 2.4], destructible: true },
     { x:   6, z: 10,  tamano: [2.4, 2.4, 2.4], destructible: true },
     { x:  -9, z: -14, tamano: [2.6, 2.6, 2.6], destructible: true },
@@ -267,11 +271,10 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   ];
 
   const obstaculos: Obstaculo[] = [];
-  // Cada repetición de muro.png cubre 4 unidades de largo (la altura siempre la cubre entera)
   const ANCHO_TILE_MURO = 4;
   const nodoGrupoObstaculos = raiz.agregarHijo(new NodoEscena('obstaculos'));
 
-    configuracionObstaculos.forEach((cfg, idx) => {
+  configuracionObstaculos.forEach((cfg, idx) => {
     const centro: [number, number, number] = [cfg.x, cfg.tamano[1] / 2, cfg.z];
     const nodoObs = nodoGrupoObstaculos.agregarHijo(new NodoEscena(`obstaculo_${idx}`));
     nodoObs.posicion = [...centro];
@@ -279,16 +282,13 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     const mallaCuerpo = nodoObs.agregarHijo(new NodoEscena(`obs_cuerpo_${idx}`));
 
     if (cfg.destructible) {
-      // Caja de carga: cubo unitario escalado; la imagen completa va en cada cara
       mallaCuerpo.escala = [...cfg.tamano];
       mallaCuerpo.dibujar = dibujarCaja(() => BLANCO, texCaja);
     } else {
-      // Muro: geometría propia con su tamaño real, para que la textura se repita sin estirarse
       const muroGeom = buildMuro(cfg.tamano[0], cfg.tamano[1], cfg.tamano[2], ANCHO_TILE_MURO);
       const vaoMuro = createVAO(gl, muroGeom);
       mallaCuerpo.dibujar = crearDibujador(vaoMuro, muroGeom.indices.length, () => BLANCO, texMuro);
 
-      // Tapa de neón cian sobre el muro
       const mallaFranja = nodoObs.agregarHijo(new NodoEscena(`obs_franja_${idx}`));
       mallaFranja.posicion = [0, cfg.tamano[1] / 2 - 0.14, 0];
       mallaFranja.escala = [cfg.tamano[0] + 0.06, 0.14, cfg.tamano[2] + 0.06];
@@ -305,16 +305,11 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     });
   });
 
-  // 3. Drones objetivo
-  const datosObjetivos: {
-    posBase: [number, number, number];
-    pos: [number, number, number];
-    vivo: boolean;
-    nodo: NodoEscena;
-  }[] = [
-    { posBase: [-12, 4.5, -5], pos: [-12, 4.5, -5], vivo: true, nodo: new NodoEscena('dron_1') },
-    { posBase: [14, 6.0, -15], pos: [14, 6.0, -15], vivo: true, nodo: new NodoEscena('dron_2') },
-    { posBase: [0, 8.0, -28],  pos: [0, 8.0, -28],  vivo: true, nodo: new NodoEscena('dron_3') },
+  // 3. Drones objetivo con Steering Behaviors (Wander + Evade + Arrive)
+  const datosObjetivos: DronIA[] = [
+    { posBase: [-12, 4.5, -5], pos: [-12, 4.5, -5], vel: vec3.create(), anguloWander: 0.4, orientacionY: 0, vivo: true, nodo: new NodoEscena('dron_1') },
+    { posBase: [14, 6.0, -15], pos: [14, 6.0, -15], vel: vec3.create(), anguloWander: 2.1, orientacionY: 0, vivo: true, nodo: new NodoEscena('dron_2') },
+    { posBase: [0, 8.0, -28],  pos: [0, 8.0, -28],  vel: vec3.create(), anguloWander: 4.5, orientacionY: 0, vivo: true, nodo: new NodoEscena('dron_3') },
   ];
 
   for (const obj of datosObjetivos) {
@@ -347,10 +342,6 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     n.escala = esc;
     n.rotacion = rot;
 
-    // Las piezas de carrocería (colores primario y secundario de la paleta) llevan la textura
-    // neutra de blindaje; las de neón, propulsores y acentos quedan lisas para que sigan brillando.
-    // Se reconoce comparando el color que devuelve la pieza con los de la paleta actual: los
-    // obtenerColor devuelven el mismo arreglo de la paleta, así que basta comparar referencias.
     const p = paletaActual();
     const color = obtenerColor();
     const esCarroceria = color === p.primario || color === p.primarioClaro
@@ -360,6 +351,8 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     n.dibujar = forma === 'caja' ? dibujarCaja(obtenerColor, textura) : dibujarCuna(obtenerColor, textura);
     return n;
   }
+
+  const nodosEscape: NodoEscena[] = [];
 
   for (const lado of [-1, 1]) {
     agregarPieza(nodoTanque, `ponton_cuerpo_${lado}`, 'caja',
@@ -382,8 +375,9 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
         [lado * 1.12, 0.11, zPod], [0.52, 0.04, 0.65], () => paletaActual().neon);
     }
 
-    agregarPieza(nodoTanque, `escape_${lado}`, 'caja',
+    const escape = agregarPieza(nodoTanque, `escape_${lado}`, 'caja',
       [lado * 0.70, 0.76, 2.18], [0.62, 0.26, 0.10], () => paletaActual().propulsor);
+    nodosEscape.push(escape);
   }
 
   agregarPieza(nodoTanque, 'casco_central', 'caja',
@@ -428,7 +422,6 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   agregarPieza(nodoCanon, 'canon_coaxial', 'caja',
     [0.22, -0.02, -1.15], [0.07, 0.07, 1.45], () => [0.18, 0.19, 0.22, 1.0]);
 
-  // Lente luminoso en la punta del emisor coaxial
   const nodoPuntaLaser = nodoCanon.agregarHijo(new NodoEscena('punta_laser'));
   nodoPuntaLaser.posicion = [0.22, -0.02, -1.90];
   agregarPieza(nodoPuntaLaser, 'laser_lente', 'caja',
@@ -449,10 +442,185 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   mallaBalaReposo.escala = [RADIO_BALA, RADIO_BALA, RADIO_BALA];
   mallaBalaReposo.dibujar = dibujarEsfera(() => paletaActual().neon);
 
-  // ─── Skybox (cubo que sigue a la cámara) ────────────────────────────
-  // Es un árbol aparte de un solo nodo: se dibuja primero, antes que el resto de la escena.
-  // Usa la misma caja unitaria (cajaGeom) escalada; queda a ±400 de la cámara, dentro del plano
-  // lejano de la proyección (1000), así que nunca se recorta.
+  // ─── Sistema de Partículas (4 Familias con Billboards Esféricos) ─────
+  const sistemaParticulas = new SistemaParticulas();
+
+  // FAMILIA 1: Ráfagas balísticas y de impulso (explosiones + fogonazo de disparo)
+  const emisorExplosionNucleo = sistemaParticulas.agregarEmisor(
+    new EmisorParticulas({
+      nombre: 'explosion_nucleo',
+      maxParticulas: 80,
+      tasaEmision: 0,
+      forma: 'esfera',
+      radioForma: 0.4,
+      vidaMin: 0.35,
+      vidaMax: 0.65,
+      velocidadMin: 1.5,
+      velocidadMax: 5.5,
+      dispersion: Math.PI,
+      gravedad: 1.5,
+      arrastre: 2.5,
+      tamanoInicio: 1.2,
+      tamanoFin: 3.6,
+      curvaTamano: easeOutCubic,
+      colorInicio: [1.0, 0.92, 0.35, 1.0],
+      colorFin: [1.0, 0.12, 0.35, 0.0],
+      curvaAlfa: linear,
+      textura: spriteChispa,
+      aditivo: true,
+    }),
+  );
+
+  const emisorExplosionChispas = sistemaParticulas.agregarEmisor(
+    new EmisorParticulas({
+      nombre: 'explosion_chispas',
+      maxParticulas: 260,
+      tasaEmision: 0,
+      forma: 'esfera',
+      radioForma: 0.3,
+      vidaMin: 0.55,
+      vidaMax: 1.15,
+      velocidadMin: 6.0,
+      velocidadMax: 18.0,
+      dispersion: Math.PI,
+      gravedad: -18.0,
+      arrastre: 1.2,
+      tamanoInicio: 0.42,
+      tamanoFin: 0.05,
+      curvaTamano: easeOutCubic,
+      colorInicio: [0.0, 0.96, 1.0, 1.0],
+      colorFin: [1.0, 0.35, 0.08, 0.0],
+      curvaAlfa: linear,
+      textura: spriteChispa,
+      aditivo: true,
+    }),
+  );
+
+  // FAMILIA 2: Estelas y movimiento anclado (estela del proyectil + propulsores del tanque)
+  const emisorEstelaBala = sistemaParticulas.agregarEmisor(
+    new EmisorParticulas({
+      nombre: 'estela_proyectil',
+      maxParticulas: 160,
+      tasaEmision: 75,
+      activa: false,
+      forma: 'esfera',
+      radioForma: 0.12,
+      vidaMin: 0.25,
+      vidaMax: 0.48,
+      velocidadMin: 0.3,
+      velocidadMax: 1.4,
+      dispersion: Math.PI,
+      gravedad: 0.8,
+      arrastre: 2.0,
+      tamanoInicio: 0.48,
+      tamanoFin: 0.04,
+      curvaTamano: easeOutCubic,
+      colorInicio: [0.0, 0.94, 1.0, 0.95],
+      colorFin: [1.0, 0.12, 0.55, 0.0],
+      curvaAlfa: linear,
+      textura: spriteChispa,
+      aditivo: true,
+    }),
+  );
+
+  const emisoresPropulsor = nodosEscape.map((_, idx) =>
+    sistemaParticulas.agregarEmisor(
+      new EmisorParticulas({
+        nombre: `propulsor_tanque_${idx}`,
+        maxParticulas: 120,
+        tasaEmision: 24,
+        activa: true,
+        forma: 'esfera',
+        radioForma: 0.16,
+        vidaMin: 0.22,
+        vidaMax: 0.45,
+        velocidadMin: 1.5,
+        velocidadMax: 4.5,
+        dispersion: 0.65,
+        gravedad: 0.5,
+        arrastre: 3.0,
+        tamanoInicio: 0.45,
+        tamanoFin: 0.06,
+        curvaTamano: easeOutCubic,
+        colorInicio: [1.0, 0.55, 0.12, 0.9],
+        colorFin: [0.95, 0.15, 0.08, 0.0],
+        curvaAlfa: linear,
+        textura: spriteChispa,
+        aditivo: true,
+      }),
+    ),
+  );
+
+  // FAMILIA 3: Clima ambiental y continuo (lluvia neón en el mapa, toggle con P)
+  const emisorLluvia = sistemaParticulas.agregarEmisor(
+    new EmisorParticulas({
+      nombre: 'clima_lluvia_neon',
+      maxParticulas: 420,
+      tasaEmision: 210,
+      activa: true,
+      forma: 'caja',
+      extensionCaja: [38, 1, 38],
+      vidaMin: 1.0,
+      vidaMax: 1.45,
+      velocidadMin: 22.0,
+      velocidadMax: 28.0,
+      direccionBase: [0.08, -1.0, 0.04],
+      dispersion: 0.04,
+      rotacionInicialMin: -0.08,
+      rotacionInicialMax: -0.08,
+      velocidadAngularMin: 0,
+      velocidadAngularMax: 0,
+      gravedad: -6.0,
+      tamanoInicio: 0.75,
+      tamanoFin: 0.75,
+      curvaTamano: linear,
+      colorInicio: [0.18, 0.92, 1.0, 0.48],
+      colorFin: [0.45, 0.75, 1.0, 0.15],
+      curvaAlfa: linear,
+      textura: spriteGota,
+      aditivo: false,
+    }),
+  );
+
+  // FAMILIA 4: Enjambres y campos atractores (vórtice de energía/nanobots en espiral, tecla B)
+  const posVorticeAtractor = vec3.fromValues(0, 3.2, -2);
+  const emisorVortice = sistemaParticulas.agregarEmisor(
+    new EmisorParticulas({
+      nombre: 'enjambre_vortice_atractor',
+      maxParticulas: 160,
+      tasaEmision: 65,
+      activa: true,
+      forma: 'anillo',
+      radioForma: 3.4,
+      vidaMin: 1.4,
+      vidaMax: 2.2,
+      velocidadMin: 0.4,
+      velocidadMax: 1.2,
+      dispersion: Math.PI,
+      arrastre: 1.4,
+      atractor: {
+        activo: true,
+        fuerzaRadial: 8.5,
+        fuerzaTangencial: 16.0,
+      },
+      tamanoInicio: 0.22,
+      tamanoFin: 0.55,
+      curvaTamano: easeOutBack,
+      colorInicio: [0.98, 0.92, 0.06, 0.95],
+      colorFin: [0.0, 0.94, 1.0, 0.0],
+      curvaAlfa: linear,
+      textura: spriteOrbe,
+      aditivo: true,
+    }),
+  );
+  vec3.copy(emisorVortice.posicion, posVorticeAtractor);
+
+  function detonarExplosion(lugar: ReadonlyVec3, intensidad = 1) {
+    emisorExplosionNucleo.emitirRafaga(Math.round(18 * intensidad), lugar);
+    emisorExplosionChispas.emitirRafaga(Math.round(55 * intensidad), lugar);
+  }
+
+  // ─── Skybox ─────────────────────────────────────────────────────────
   const TAMANO_SKYBOX = 800;
   const nodoSkybox = new NodoEscena('skybox');
   nodoSkybox.escala = [TAMANO_SKYBOX, TAMANO_SKYBOX, TAMANO_SKYBOX];
@@ -460,25 +628,20 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     ff.setModelMatrix(matrizMundo);
     ff.setColor(BLANCO);
     gl.bindVertexArray(vaoCaja);
-    // En buildBox las caras van en orden: frente, atrás, izquierda, derecha, arriba y abajo,
-    // con 6 índices cada una. Los 4 lados son los primeros 24 índices.
     usarTextura(gl, texCieloLados);
     ff.drawElements(gl.TRIANGLES, 24, gl.UNSIGNED_SHORT, 0);
-    // La tapa son los 6 índices siguientes: empiezan en el byte 24 × 2 (cada índice ocupa 2 bytes).
-    // La cara de abajo no se dibuja: siempre la tapa el suelo.
     usarTextura(gl, texCieloArriba);
     ff.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 24 * 2);
   };
 
-  // ─── Billboards cilíndricos (decoración, sin colisión) ──────────────
-  // Van en un árbol aparte porque se dibujan en su propia pasada, después de todo lo opaco.
+  // ─── Billboards cilíndricos ─────────────────────────────────────────
   const raizBillboards = new NodoEscena('raiz_billboards');
 
   interface Billboard {
     nodo: NodoEscena;
     x: number;
     z: number;
-    distancia2: number; // distancia al cuadrado a la cámara, para ordenarlos
+    distancia2: number;
   }
   const billboards: Billboard[] = [];
 
@@ -488,16 +651,13 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   };
 
   const configuracionBillboards: { x: number; z: number; tipo: keyof typeof TIPOS_BILLBOARD }[] = [
-    // Palmeras de neón en las orillas del terreno
     { x: -33, z: -33, tipo: 'palmera' }, { x: 33, z: -33, tipo: 'palmera' },
     { x: -33, z: 33, tipo: 'palmera' },  { x: 33, z: 33, tipo: 'palmera' },
     { x: -35, z: 0, tipo: 'palmera' },   { x: 35, z: 6, tipo: 'palmera' },
     { x: 0, z: -35, tipo: 'palmera' },   { x: -9, z: 33, tipo: 'palmera' },
     { x: 10, z: 34, tipo: 'palmera' },
-    // Algunas más adentro, para verlas de cerca
     { x: -27, z: 12, tipo: 'palmera' }, { x: 28, z: -6, tipo: 'palmera' },
     { x: -6, z: -27, tipo: 'palmera' },
-    // Arbustos junto a los muros
     { x: -15, z: 8, tipo: 'arbusto' },   { x: 15, z: 2, tipo: 'arbusto' },
     { x: -6, z: -11, tipo: 'arbusto' },  { x: 25, z: -14, tipo: 'arbusto' },
     { x: -24, z: -12, tipo: 'arbusto' }, { x: -13, z: 25.5, tipo: 'arbusto' },
@@ -507,25 +667,16 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   configuracionBillboards.forEach((cfg, idx) => {
     const tipo = TIPOS_BILLBOARD[cfg.tipo];
     const nodo = raizBillboards.agregarHijo(new NodoEscena(`billboard_${cfg.tipo}_${idx}`));
-    // buildQuad está centrado en el origen: se sube medio alto para que la base toque el suelo
     nodo.posicion = [cfg.x, tipo.alto / 2, cfg.z];
     nodo.escala = [tipo.ancho, tipo.alto, 1];
     nodo.dibujar = crearDibujador(vaoQuad, quadGeom.indices.length, () => BLANCO, tipo.textura);
     billboards.push({ nodo, x: cfg.x, z: cfg.z, distancia2: 0 });
   });
 
-  /**
-   * Entrada: la posición actual de la cámara (posCamara).
-   * Salida: ninguna.
-   * Qué hace: gira cada billboard SOLO en Y para que su cara (+Z del quad) mire a la cámara
-   * (por eso es cilíndrico: no se inclina hacia arriba ni hacia abajo) y los ordena del más
-   * lejano al más cercano, para que la transparencia se mezcle en el orden correcto.
-   */
   function orientarBillboards(camara: vec3) {
     for (const b of billboards) {
       const dx = camara[0] - b.x;
       const dz = camara[2] - b.z;
-      // Girar θ en Y lleva el eje +Z a (sen θ, 0, cos θ): con θ = atan2(dx, dz) apunta a la cámara
       b.nodo.rotacion[1] = Math.atan2(dx, dz);
       b.distancia2 = dx * dx + dz * dz;
     }
@@ -605,26 +756,16 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     );
   }
 
-    // ─── Etiquetas de texto de la interfaz (font mapping) ───────────────
-  const MARGEN_HUD = 20; // separación de los bordes de la pantalla, en píxeles
-  const SEPARACION_HUD = 12; // espacio mínimo entre dos etiquetas
-  // Por debajo de este ancho de ventana, la interfaz se dibuja a la mitad de tamaño
+  const MARGEN_HUD = 20;
+  const SEPARACION_HUD = 12;
   const ANCHO_MINIMO_HUD = 940;
-  const RELLENO_HUD = 10; // espacio entre el texto y el borde de su panel
+  const RELLENO_HUD = 10;
   const ANCHO_ACENTO_HUD = 4;
   const COLOR_PANEL_HUD: ColorRGBA = [0.04, 0.05, 0.11, 0.72];
 
-  /**
-   * Entrada: nombre del nodo, escala entera del texto, color del texto y color del acento de neón.
-   * Salida: la etiqueta, con su nodo (para posicionarla) y la función actualizar(texto).
-   * Qué hace: arma un subárbol de la interfaz con panel translúcido, barra de acento a la izquierda,
-   * línea inferior y el texto. La posición del nodo es la esquina superior izquierda del panel.
-   * Al cambiar el texto, el panel se ajusta a su ancho.
-   */
   function crearEtiquetaHUD(nombre: string, escala: number, colorTexto: ColorRGBA, colorAcento: ColorRGBA) {
     const nodo = raizHUD.agregarHijo(new NodoEscena(nombre));
 
-    // Los hijos se dibujan en orden: primero el panel, encima el acento y al final el texto
     const fondo = nodo.agregarHijo(new NodoEscena(`${nombre}_fondo`));
     fondo.dibujar = crearDibujador(vaoQuad, quadGeom.indices.length, () => COLOR_PANEL_HUD);
     const acento = nodo.agregarHijo(new NodoEscena(`${nombre}_acento`));
@@ -644,8 +785,6 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       texto.setTexto(contenido);
       ancho = ANCHO_ACENTO_HUD + texto.ancho + 2 * RELLENO_HUD;
       alto = texto.alto + 2 * RELLENO_HUD;
-      // buildQuad está centrado en el origen: se desplaza medio tamaño para que crezca hacia
-      // la derecha y hacia abajo desde la esquina superior izquierda
       fondo.posicion = [ancho / 2, -alto / 2, 0];
       fondo.escala = [ancho, alto, 1];
       acento.posicion = [ANCHO_ACENTO_HUD / 2, -alto / 2, 0];
@@ -657,7 +796,6 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     return {
       nodo,
       actualizar,
-      // Cambia el tamaño del texto; el panel se reajusta en el siguiente actualizar()
       setEscala: (e: number) => texto.setEscala(e),
       get ancho() { return ancho; },
       get alto() { return alto; },
@@ -705,18 +843,14 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     nodoTorreta.rotacion[1] = anguloTorreta;
     nodoCanon.rotacion[0] = canonAngle * (Math.PI / 180);
 
+    // Retroceso elástico (easeOutElastic) del cañón tras disparar
+    const retroceso = tiempoRetrocesoCanon < 1
+      ? (1 - easeOutElastic(tiempoRetrocesoCanon)) * 0.42
+      : 0;
+    nodoCanon.posicion[2] = -0.92 + retroceso;
+
     mallaBalaReposo.visible = balaDisponible && camaraActual !== 'PRIMERA_PERSONA';
     nodoBalaVuelo.visible = !balaDisponible;
-  }
-
-  function actualizarDrones() {
-    datosObjetivos.forEach((obj, idx) => {
-      if (!obj.vivo) return;
-      const offsetY = Math.sin(reloj * 2.2 + idx * 1.7) * 0.4;
-      obj.pos[1] = obj.posBase[1] + offsetY;
-      obj.nodo.posicion[1] = obj.pos[1];
-      obj.nodo.rotacion[1] = reloj * 1.2 + idx;
-    });
   }
 
   function reiniciarJuego() {
@@ -732,10 +866,12 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     balaDisponible = true;
     puntaje = 0;
     acumulador = 0;
+    emisorEstelaBala.activa = false;
 
     for (const obj of datosObjetivos) {
       obj.vivo = true;
       obj.pos = [...obj.posBase];
+      vec3.set(obj.vel, 0, 0, 0);
       obj.nodo.posicion = [...obj.posBase];
       obj.nodo.visible = true;
     }
@@ -762,19 +898,38 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
 
     bala.t = 0;
     vec3.copy(bala.pos, bala.p0);
+    vec3.copy(bala.velActual, bala.v0);
     acumulador = 0;
     balaDisponible = false;
+    tiempoRetrocesoCanon = 0;
+
+    // Fogonazo balístico en la boca del cañón + activar estela del proyectil
+    const colorNeon = paletaActual().neon;
+    emisorExplosionNucleo.emitirRafaga(8, bala.p0);
+    emisorExplosionChispas.emitirRafaga(18, bala.p0);
+    emisorEstelaBala.colorOverrideInicio = [...colorNeon];
+    vec3.copy(emisorEstelaBala.posicion, bala.p0);
+    emisorEstelaBala.activa = true;
   }
 
   function actualizarBala(dt: number) {
-    if (balaDisponible) return;
+    if (balaDisponible) {
+      emisorEstelaBala.activa = false;
+      return;
+    }
     acumulador += dt;
     while (acumulador >= PASO_FISICA && !balaDisponible) {
       acumulador -= PASO_FISICA;
       bala.t += PASO_FISICA;
       posicionBala(bala.t, bala.pos);
+      vec3.set(
+        bala.velActual,
+        bala.v0[0],
+        bala.v0[1] - GRAVEDAD * bala.t,
+        bala.v0[2],
+      );
 
-      // 1. Impacto contra drones objetivo (esfera vs esfera)
+      // 1. Impacto contra drones objetivo
       for (const obj of datosObjetivos) {
         if (!obj.vivo) continue;
         const d2 = vec3.squaredDistance(bala.pos, obj.pos);
@@ -783,12 +938,14 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
           obj.vivo = false;
           obj.nodo.visible = false;
           puntaje += 100;
+          tiempoPopPuntaje = 0;
+          detonarExplosion(obj.pos, 1.35);
           balaDisponible = true;
           break;
         }
       }
 
-      // 2. Impacto contra obstáculos 3D (esfera vs AABB)
+      // 2. Impacto contra obstáculos 3D
       if (!balaDisponible) {
         for (const obs of obstaculos) {
           if (!obs.activo) continue;
@@ -797,6 +954,10 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
               obs.activo = false;
               obs.nodo.visible = false;
               puntaje += 50;
+              tiempoPopPuntaje = 0;
+              detonarExplosion(obs.centro, 1.1);
+            } else {
+              detonarExplosion(bala.pos, 0.55);
             }
             balaDisponible = true;
             break;
@@ -809,6 +970,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
         Math.abs(bala.pos[0]) <= MITAD_TERRENO && Math.abs(bala.pos[2]) <= MITAD_TERRENO;
 
       if (!balaDisponible && ((sobreTerreno && bala.pos[1] - RADIO_BALA <= 0) || bala.pos[1] < -20)) {
+        if (sobreTerreno) detonarExplosion(bala.pos, 0.5);
         balaDisponible = true;
       }
     }
@@ -816,10 +978,11 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     nodoBalaVuelo.posicion[0] = bala.pos[0];
     nodoBalaVuelo.posicion[1] = bala.pos[1];
     nodoBalaVuelo.posicion[2] = bala.pos[2];
+    vec3.copy(emisorEstelaBala.posicion, bala.pos);
+    emisorEstelaBala.activa = !balaDisponible;
   }
 
   iniciarControles();
-  // Si dejaste el mp3 directo en public/ en vez de public/audio/, cambia la ruta a './arasaka.mp3'
   iniciarMusica('./audio/arasaka.mp3', 0.35);
 
   // ─── Ciclo principal ────────────────────────────────────────────────
@@ -829,6 +992,10 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     const dt = Math.min((ahora - ultimo) / 1000, 0.1);
     ultimo = ahora;
     reloj += dt;
+
+    if (tiempoRetrocesoCanon < 1) tiempoRetrocesoCanon = Math.min(1, tiempoRetrocesoCanon + dt / 0.45);
+    if (tiempoPopPuntaje < 1) tiempoPopPuntaje = Math.min(1, tiempoPopPuntaje + dt / 0.4);
+    if (tiempoTurboManual > 0) tiempoTurboManual = Math.max(0, tiempoTurboManual - dt);
 
     if (canvas.width !== canvas.clientWidth || canvas.height !== canvas.clientHeight) {
       canvas.width = canvas.clientWidth;
@@ -842,6 +1009,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     const VEL_GIRO_CUERPO = 1.8;
     const VEL_GIRO_TORRETA = 2.0;
     const VEL_ELEVACION = 75;
+    const enMovimiento = !cayendo && (teclado.W || teclado.S || teclado.A || teclado.D);
 
     if (!cayendo) {
       if (teclado.A) anguloCuerpo += VEL_GIRO_CUERPO * dt;
@@ -890,7 +1058,50 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     if (sePresiono('KeyM')) alternarMusica();
     if (sePresiono('KeyR')) reiniciarJuego();
 
-    actualizarDrones();
+    // ─── Teclas de prueba para la Fase 3 (Partículas e IA) ───
+    // G: Detonar ráfaga balística delante del tanque (Familia 1)
+    if (sePresiono('KeyG')) {
+      const fx = tanqueX - Math.sin(anguloCuerpo) * 10;
+      const fz = tanqueZ - Math.cos(anguloCuerpo) * 10;
+      detonarExplosion([fx, Math.max(1.5, tanqueY + 2.2), fz], 1.25);
+    }
+    // T: Activar sobreimpulso de estela en los propulsores (Familia 2)
+    if (sePresiono('KeyT')) {
+      tiempoTurboManual = 1.6;
+    }
+    // P: Alternar clima ambiental de lluvia neón (Familia 3)
+    if (sePresiono('KeyP')) {
+      emisorLluvia.activa = !emisorLluvia.activa;
+    }
+    // B: Invocar vórtice atractor frente al tanque (Familia 4)
+    if (sePresiono('KeyB')) {
+      const vx = tanqueX - Math.sin(anguloCuerpo) * 12;
+      const vz = tanqueZ - Math.cos(anguloCuerpo) * 12;
+      vec3.set(emisorVortice.posicion, vx, Math.max(2.5, tanqueY + 3.0), vz);
+      emisorVortice.emitirRafaga(35);
+    }
+    // I: Alternar Steering Behaviors cinemáticos en los drones (Extra 2)
+    if (sePresiono('KeyI')) {
+      iaDronesActiva = !iaDronesActiva;
+    }
+
+    vec3.set(posTanqueVec, tanqueX, tanqueY, tanqueZ);
+    actualizarSteeringDrones(
+      datosObjetivos,
+      {
+        posTanque: posTanqueVec,
+        posBala: bala.pos,
+        velBala: bala.velActual,
+        balaActiva: !balaDisponible,
+        radioDron: RADIO_OBJETIVO,
+        limiteArena: MITAD_TERRENO,
+        obstaculos,
+        iaActiva: iaDronesActiva,
+        reloj,
+      },
+      dt,
+    );
+
     sincronizarNodosTanque();
     raiz.actualizarMatrices();
 
@@ -902,6 +1113,19 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
 
     actualizarBala(dt);
     if (!balaDisponible) nodoBalaVuelo.actualizarMatrices();
+
+    // Sincronizar emisores anclados al tanque y al clima
+    const turboActivo = enMovimiento || tiempoTurboManual > 0;
+    const colorProp = paletaActual().propulsor;
+    nodosEscape.forEach((nodoEsc, idx) => {
+      const em = emisoresPropulsor[idx];
+      mat4.getTranslation(em.posicion, nodoEsc.matrizMundo);
+      em.tasaEmision = turboActivo ? 85 : 18;
+      em.colorOverrideInicio = [...colorProp];
+    });
+    vec3.set(emisorLluvia.posicion, tanqueX, Math.max(22, tanqueY + 24), tanqueZ);
+
+    sistemaParticulas.actualizar(dt);
 
     laser.actualizar({
       matrizPuntaCanon: nodoPuntaCanon.matrizMundo,
@@ -932,13 +1156,11 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       nodoPuntaCanon.matrizMundo,
       view3D,
       posCamara,
+      dt,
     );
     ff.setViewMatrix(view3D);
 
     // ─── PASADA 0: Skybox ───
-    // El cubo se centra en la cámara en cada cuadro: al moverse, el cielo parece infinitamente
-    // lejano (no se acerca nunca). Con depthMask(false) no escribe profundidad, así que todo lo
-    // que se dibuja después queda por delante aunque el cubo esté "más cerca" en el depth buffer.
     nodoSkybox.posicion = [posCamara[0], posCamara[1], posCamara[2]];
     nodoSkybox.actualizarMatrices();
     gl.depthMask(false);
@@ -947,16 +1169,18 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
 
     raiz.renderizar();
 
-    
-    // ─── PASADA 1b: Billboards cilíndricos (transparentes) ───
-    // Van después de lo opaco: así los muros y el tanque ya están en el depth buffer y los
-    // tapan bien. Con depthMask(false) las zonas transparentes de un billboard no "borran"
-    // lo que queda detrás; por eso además se dibujan del más lejano al más cercano.
+    // ─── PASADA 1b: Billboards cilíndricos ───
     orientarBillboards(posCamara);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
     raizBillboards.renderizar();
+    gl.depthMask(true);
+
+    // ─── PASADA 1c: Sistema de Partículas (Billboards Esféricos) ───
+    gl.enable(gl.BLEND);
+    gl.depthMask(false);
+    sistemaParticulas.renderizar(gl, ff, vaoQuad, view3D, posCamara);
     gl.depthMask(true);
 
     // ─── PASADA 2: Interfaz 2D (Cámara Ortográfica) ───
@@ -975,33 +1199,25 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     nodoMira.posicion[0] = canvas.width / 2;
     nodoMira.posicion[1] = canvas.height / 2;
 
-    // ─── Interfaz adaptable al ancho de la ventana ───
-    // Escala base: 2 en ventanas normales y 1 (mitad de tamaño) en ventanas angostas
     const escalaHUD = canvas.width < ANCHO_MINIMO_HUD ? 1 : 2;
-    const superiorHUD = canvas.height - MARGEN_HUD; // borde superior de la fila de etiquetas
+    const superiorHUD = canvas.height - MARGEN_HUD;
 
-    // Textos del cuadro: setTexto/setEscala solo tocan la GPU cuando algo cambia
     etiquetaCamara.setEscala(escalaHUD);
     etiquetaCamara.actualizar(NOMBRE_CAMARA[camaraActual]);
     etiquetaFuerza.setEscala(escalaHUD);
     etiquetaFuerza.actualizar(`FUERZA ${nivelFuerza}/3`);
 
-    // Superior izquierda: cámara actual
     etiquetaCamara.nodo.posicion[0] = MARGEN_HUD;
     etiquetaCamara.nodo.posicion[1] = superiorHUD;
-    // Superior derecha: etiqueta de fuerza
+
     etiquetaFuerza.nodo.posicion[0] = canvas.width - MARGEN_HUD - etiquetaFuerza.ancho;
     etiquetaFuerza.nodo.posicion[1] = superiorHUD;
 
-    // Debajo de la etiqueta de fuerza, el panel de barras (siempre visible). Se escala el nodo
-    // padre y, por la jerarquía, sus hijos (fondo, bordes y barras) se escalan con él.
-    // El panel mide 176×66 a escala 1 del nodo y se posiciona por su centro.
     const escalaPanelFuerza = escalaHUD / 2;
     nodoFuerzaHUD.escala = [escalaPanelFuerza, escalaPanelFuerza, 1];
     nodoFuerzaHUD.posicion[0] = canvas.width - MARGEN_HUD - 88 * escalaPanelFuerza;
     nodoFuerzaHUD.posicion[1] = superiorHUD - etiquetaFuerza.alto - 8 - 33 * escalaPanelFuerza;
 
-    // Superior central: puntaje. Hueco libre entre la etiqueta de la cámara y la de fuerza
     const textoPuntaje = `PUNTOS ${String(puntaje).padStart(5, '0')}`;
     const libreIzq = MARGEN_HUD + etiquetaCamara.ancho + SEPARACION_HUD;
     const libreDer = canvas.width - MARGEN_HUD - etiquetaFuerza.ancho - SEPARACION_HUD;
@@ -1009,18 +1225,23 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       const x = Math.round((canvas.width - etiquetaPuntaje.ancho) / 2);
       return x >= libreIzq && x + etiquetaPuntaje.ancho <= libreDer;
     };
-    // Primero se intenta más grande que el resto; si no cabe en el hueco, a la escala base
+
     etiquetaPuntaje.setEscala(escalaHUD + 1);
     etiquetaPuntaje.actualizar(textoPuntaje);
     if (!cabeEnFila()) {
       etiquetaPuntaje.setEscala(escalaHUD);
       etiquetaPuntaje.actualizar(textoPuntaje);
     }
-    // Si ni así cabe, baja a una segunda fila, centrado debajo de la etiqueta de la cámara
+
+    // Rebote no lineal (easeOutBounce) en el eje Y al sumar puntos
+    const desplazamientoBounce = tiempoPopPuntaje < 1
+      ? (1 - easeOutBounce(tiempoPopPuntaje)) * 18
+      : 0;
+
     etiquetaPuntaje.nodo.posicion[0] = Math.round((canvas.width - etiquetaPuntaje.ancho) / 2);
-    etiquetaPuntaje.nodo.posicion[1] = cabeEnFila()
+    etiquetaPuntaje.nodo.posicion[1] = (cabeEnFila()
       ? superiorHUD
-      : superiorHUD - etiquetaCamara.alto - SEPARACION_HUD;
+      : superiorHUD - etiquetaCamara.alto - SEPARACION_HUD) - desplazamientoBounce;
 
     raizHUD.actualizarMatrices();
     raizHUD.renderizar();
