@@ -24,7 +24,7 @@ import { AABB, crearAABB, colisionAABB, colisionEsferaAABB } from './colisiones'
 import { iniciarMusica, alternarMusica } from './audio';
 import { crearSistemaLaser } from './laser';
 import { SistemaParticulas, EmisorParticulas } from './particulas';
-import { easeOutCubic, easeOutElastic, easeOutBounce, easeOutBack, linear } from './easing';
+import { easeOutCubic, easeInOutCubic, easeOutElastic, easeOutBounce, easeOutBack, linear, interpolarNumero } from './easing';
 import { DronIA, actualizarSteeringDrones } from './steering';
 
 type ColorRGBA = [number, number, number, number];
@@ -807,6 +807,35 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   const etiquetaPuntaje = crearEtiquetaHUD('hud_puntaje', 3, COLOR_AMARILLO_HUD, COLOR_MAGENTA_HUD);
   const etiquetaFuerza = crearEtiquetaHUD('hud_fuerza', 2, COLOR_AMARILLO_HUD, COLOR_AMARILLO_HUD);
 
+  // ─── Indicador de orientación (primera persona) ───
+  // Vista superior del tanque: el cañón siempre apunta hacia arriba, que es hacia donde mira la
+  // cámara, y el chasis gira debajo. La flecha del chasis muestra hacia dónde avanza W.
+  const nodoOrientacion = raizHUD.agregarHijo(new NodoEscena('hud_orientacion'));
+  const agregarBarraHUD = (
+    padre: NodoEscena,
+    pos: [number, number],
+    tamano: [number, number],
+    color: () => ColorRGBA,
+    giro = 0,
+  ) => {
+    const n = padre.agregarHijo(new NodoEscena('hud_orientacion_barra'));
+    n.posicion = [pos[0], pos[1], 0];
+    n.escala = [tamano[0], tamano[1], 1];
+    n.rotacion[2] = giro;
+    n.dibujar = crearDibujador(vaoQuad, quadGeom.indices.length, color);
+  };
+
+  agregarBarraHUD(nodoOrientacion, [0, 0], [112, 112], () => COLOR_PANEL_HUD);
+  const nodoChasisHUD = nodoOrientacion.agregarHijo(new NodoEscena('hud_orientacion_chasis'));
+  agregarBarraHUD(nodoChasisHUD, [-15, 0], [6, 46], () => COLOR_CIAN_HUD); // orugas
+  agregarBarraHUD(nodoChasisHUD, [15, 0], [6, 46], () => COLOR_CIAN_HUD);
+  agregarBarraHUD(nodoChasisHUD, [0, 14], [24, 4], () => COLOR_CIAN_HUD);  // frente y parte trasera
+  agregarBarraHUD(nodoChasisHUD, [0, -18], [24, 4], () => COLOR_CIAN_HUD);
+  agregarBarraHUD(nodoChasisHUD, [-7, 37], [4, 22], () => COLOR_CIAN_HUD, -Math.PI / 4); // flecha
+  agregarBarraHUD(nodoChasisHUD, [7, 37], [4, 22], () => COLOR_CIAN_HUD, Math.PI / 4);
+  agregarBarraHUD(nodoOrientacion, [0, 0], [14, 14], () => COLOR_AMARILLO_HUD); // torreta y cañón
+  agregarBarraHUD(nodoOrientacion, [0, 18], [4, 26], () => COLOR_AMARILLO_HUD);
+
   // ─── Matrices reutilizables ─────────────────────────────────────────
   const proj3D = mat4.create();
   const view3D = mat4.create();
@@ -861,6 +890,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     velocidadY = 0;
     tiempoTurboManual = 0;
     intensidadTurbo = 0;
+    progresoCentrado = 1;
     nivelFuerza = 1;
     balaDisponible = true;
     puntaje = 0;
@@ -989,6 +1019,11 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   iniciarControles();
   iniciarMusica('./audio/arasaka.mp3', 0.35);
 
+  // Centrado de la torreta (tecla X): vuelve al frente del chasis con una curva suave
+  const DURACION_CENTRADO = 0.45;
+  let progresoCentrado = 1; // 0..1; en 1 no hay centrado en curso
+  let anguloTorretaInicial = 0;
+
   // ─── Ciclo principal ────────────────────────────────────────────────
   let ultimo = performance.now();
 
@@ -1055,6 +1090,17 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
 
     if (teclado.Izquierda) anguloTorreta += VEL_GIRO_TORRETA * dt;
     if (teclado.Derecha) anguloTorreta -= VEL_GIRO_TORRETA * dt;
+
+    if (sePresiono('KeyX')) {
+      // Ángulo equivalente entre -180° y 180°, para volver por el camino más corto
+      anguloTorretaInicial = Math.atan2(Math.sin(anguloTorreta), Math.cos(anguloTorreta));
+      progresoCentrado = 0;
+    }
+    if (teclado.Izquierda || teclado.Derecha) progresoCentrado = 1; // las flechas mandan
+    if (progresoCentrado < 1) {
+      progresoCentrado = Math.min(1, progresoCentrado + dt / DURACION_CENTRADO);
+      anguloTorreta = interpolarNumero(anguloTorretaInicial, 0, progresoCentrado, easeInOutCubic);
+    }
 
     if (teclado.Arriba) canonAngle += VEL_ELEVACION * dt;
     if (teclado.Abajo) canonAngle -= VEL_ELEVACION * dt;
@@ -1271,6 +1317,14 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     etiquetaPuntaje.nodo.posicion[1] = (cabeEnFila()
       ? superiorHUD
       : superiorHUD - etiquetaCamara.alto - SEPARACION_HUD) - desplazamientoBounce;
+
+    // Indicador de orientación de la torreta respecto al chasis
+    const escalaOrientacion = escalaHUD === 1 ? 0.7 : 1;
+    nodoOrientacion.visible = enPrimeraPersona;
+    nodoOrientacion.escala = [escalaOrientacion, escalaOrientacion, 1];
+    nodoOrientacion.posicion[0] = canvas.width / 2;
+    nodoOrientacion.posicion[1] = MARGEN_HUD + 56 * escalaOrientacion;
+    nodoChasisHUD.rotacion[2] = -anguloTorreta;
 
     raizHUD.actualizarMatrices();
     raizHUD.renderizar();

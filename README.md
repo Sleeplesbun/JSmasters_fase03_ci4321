@@ -33,6 +33,7 @@ Necesitas [Node.js](https://nodejs.org) 20.19 o más reciente.
 | W / S | Avanza / retrocede el tanque |
 | A / D | Gira la base del tanque a la izquierda / derecha |
 | ← → | Gira la torreta a la izquierda / derecha |
+| X | Centra la torreta con el frente del tanque |
 | ↑ ↓ | Sube / baja el cañón (entre 5° y 85°) |
 | 1, 2, 3 | Elige el nivel de fuerza del disparo |
 | F | Pasa al siguiente nivel de fuerza (1 → 2 → 3 → 1) |
@@ -52,6 +53,8 @@ Necesitas [Node.js](https://nodejs.org) 20.19 o más reciente.
 | P | Enciende / apaga la lluvia |
 | B | Lleva el vórtice de energía frente al tanque y lanza una ráfaga |
 | I | Enciende / apaga la inteligencia artificial de los drones |
+
+En primera persona, el indicador de abajo muestra el tanque desde arriba: el cañón marca hacia dónde miras y la flecha del chasis, hacia dónde avanza W.
 
 Si el tanque sale del terreno, cae por gravedad y el juego se reinicia.
 
