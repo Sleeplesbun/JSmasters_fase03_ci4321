@@ -48,7 +48,7 @@ Necesitas [Node.js](https://nodejs.org) 20.19 o más reciente.
 | Tecla | Qué hace |
 |---|---|
 | G | Detona una explosión delante del tanque |
-| T | Activa el turbo de los propulsores por un momento (también se intensifican al moverse) |
+| T | Turbo: durante 1,6 segundos las llamas de los propulsores crecen y, al avanzar con W, el tanque va más rápido |
 | P | Enciende / apaga la lluvia |
 | B | Lleva el vórtice de energía frente al tanque y lanza una ráfaga |
 | I | Enciende / apaga la inteligencia artificial de los drones |

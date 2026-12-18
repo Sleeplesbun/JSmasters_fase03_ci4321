@@ -74,6 +74,7 @@ interface Particula {
   velAngular: number;
   colorIni: ColorRGBA;
   colorFin: ColorRGBA;
+  escalaTamano: number;
   distCamara2: number;
 }
 
@@ -168,6 +169,9 @@ export class EmisorParticulas {
   colorOverrideFin: ColorRGBA | null = null;
   // Reemplaza a cfg.direccionBase en emisores que giran (p. ej. los propulsores del tanque)
   direccionOverride: vec3 | null = null;
+  // Multiplicadores para las partículas nuevas: permiten intensificar un efecto (p. ej. el turbo)
+  escalaVelocidad = 1;
+  escalaTamano = 1;
 
   private readonly pool: Particula[];
   private readonly cfg: ConfigEmisor;
@@ -198,6 +202,7 @@ export class EmisorParticulas {
       velAngular: 0,
       colorIni: [1, 1, 1, 1],
       colorFin: [1, 1, 1, 0],
+      escalaTamano: 1,
       distCamara2: 0,
     }));
   }
@@ -284,7 +289,8 @@ export class EmisorParticulas {
 
     this.generarDireccion(this.dirTemp);
     const vel = rangoAleatorio(this.cfg.velocidadMin, this.cfg.velocidadMax);
-    vec3.scale(p.vel, this.dirTemp, vel);
+    vec3.scale(p.vel, this.dirTemp, vel * this.escalaVelocidad);
+    p.escalaTamano = this.escalaTamano;
 
     p.rotacion = rangoAleatorio(
       this.cfg.rotacionInicialMin ?? 0,
@@ -500,7 +506,8 @@ export class SistemaParticulas {
     const kTam = (cfg.curvaTamano ?? easeOutCubic)(u);
     const kAlfa = (cfg.curvaAlfa ?? linear)(u);
 
-    const escala = Math.max(0, cfg.tamanoInicio + (cfg.tamanoFin - cfg.tamanoInicio) * kTam);
+    const tamano = cfg.tamanoInicio + (cfg.tamanoFin - cfg.tamanoInicio) * kTam;
+    const escala = Math.max(0, tamano * p.escalaTamano);
     const c = Math.cos(p.rotacion) * escala;
     const s = Math.sin(p.rotacion) * escala;
 

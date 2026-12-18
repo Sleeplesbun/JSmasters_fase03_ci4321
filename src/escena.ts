@@ -209,7 +209,8 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   // Estados de efectos no lineales y toggles de Fase 3
   let tiempoRetrocesoCanon = 1; // 0..1 para easeOutElastic del cañón al disparar
   let tiempoPopPuntaje = 1;     // 0..1 para easeOutBounce al anotar puntos
-  let tiempoTurboManual = 0;    // impulso manual de propulsores (tecla T)
+  let tiempoTurboManual = 0;    // segundos de turbo restantes (tecla T)
+  let intensidadTurbo = 0;      // 0..1, sube y baja con suavidad según el turbo
   let iaDronesActiva = true;    // toggle steering behaviors (tecla I)
 
   let indicePaleta = 0;
@@ -522,7 +523,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     sistemaParticulas.agregarEmisor(
       new EmisorParticulas({
         nombre: `propulsor_tanque_${idx}`,
-        maxParticulas: 120,
+        maxParticulas: 220,
         tasaEmision: 24,
         activa: true,
         interpolarMovimiento: true,
@@ -858,6 +859,8 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     canonAngle = 20;
     cayendo = false;
     velocidadY = 0;
+    tiempoTurboManual = 0;
+    intensidadTurbo = 0;
     nivelFuerza = 1;
     balaDisponible = true;
     puntaje = 0;
@@ -997,6 +1000,8 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     if (tiempoRetrocesoCanon < 1) tiempoRetrocesoCanon = Math.min(1, tiempoRetrocesoCanon + dt / 0.45);
     if (tiempoPopPuntaje < 1) tiempoPopPuntaje = Math.min(1, tiempoPopPuntaje + dt / 0.4);
     if (tiempoTurboManual > 0) tiempoTurboManual = Math.max(0, tiempoTurboManual - dt);
+    const objetivoTurbo = tiempoTurboManual > 0 ? 1 : 0;
+    intensidadTurbo += (objetivoTurbo - intensidadTurbo) * Math.min(1, dt * 8);
 
     if (canvas.width !== canvas.clientWidth || canvas.height !== canvas.clientHeight) {
       canvas.width = canvas.clientWidth;
@@ -1007,9 +1012,11 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
 
     // ─── Controles del tanque ───
     const VEL_AVANCE = 14;
+    const VEL_TURBO = 24;
     const VEL_GIRO_CUERPO = 1.8;
     const VEL_GIRO_TORRETA = 2.0;
     const VEL_ELEVACION = 75;
+    let encendidoTurbo = false; // true solo en el cuadro en que se presiona T
     const enMovimiento = !cayendo && (teclado.W || teclado.S || teclado.A || teclado.D);
 
     if (!cayendo) {
@@ -1019,16 +1026,20 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       const dirX = -Math.sin(anguloCuerpo);
       const dirZ = -Math.cos(anguloCuerpo);
 
-      if (teclado.W) {
-        tanqueX += dirX * VEL_AVANCE * dt;
-        tanqueZ += dirZ * VEL_AVANCE * dt;
-      }
-      if (teclado.S) {
-        tanqueX -= dirX * VEL_AVANCE * dt;
-        tanqueZ -= dirZ * VEL_AVANCE * dt;
-      }
+      // El turbo solo empuja hacia adelante
+      let velocidad = 0;
+      if (teclado.W) velocidad += VEL_AVANCE + (VEL_TURBO - VEL_AVANCE) * intensidadTurbo;
+      if (teclado.S) velocidad -= VEL_AVANCE;
 
-      resolverColisionesTanque();
+      // Se avanza en pasos de 0.5 como máximo, revisando choques en cada uno: si un cuadro tarda
+      // mucho, el tanque no puede saltar al otro lado de un muro
+      const distancia = velocidad * dt;
+      const pasos = Math.max(1, Math.ceil(Math.abs(distancia) / 0.5));
+      for (let i = 0; i < pasos; i++) {
+        tanqueX += (dirX * distancia) / pasos;
+        tanqueZ += (dirZ * distancia) / pasos;
+        resolverColisionesTanque();
+      }
 
       if (Math.abs(tanqueX) > MITAD_TERRENO || Math.abs(tanqueZ) > MITAD_TERRENO) {
         cayendo = true;
@@ -1066,9 +1077,10 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       const fz = tanqueZ - Math.cos(anguloCuerpo) * 10;
       detonarExplosion([fx, Math.max(1.5, tanqueY + 2.2), fz], 1.25);
     }
-    // T: Activar sobreimpulso de estela en los propulsores (Familia 2)
-    if (sePresiono('KeyT')) {
+    // T: Turbo: más velocidad y llamas más grandes en los propulsores (Familia 2)
+    if (sePresiono('KeyT') && !cayendo) {
       tiempoTurboManual = 1.6;
+      encendidoTurbo = true;
     }
     // P: Alternar clima ambiental de lluvia neón (Familia 3)
     if (sePresiono('KeyP')) {
@@ -1116,15 +1128,20 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     if (!balaDisponible) nodoBalaVuelo.actualizarMatrices();
 
     // Sincronizar emisores anclados al tanque y al clima
-    const turboActivo = enMovimiento || tiempoTurboManual > 0;
-    const colorProp = paletaActual().propulsor;
+    // Tres niveles: quieto (18/s), en movimiento (85/s) y turbo (hasta 260/s, con el color neón)
+    const turboActivo = tiempoTurboManual > 0;
+    const tasaBase = enMovimiento ? 85 : 18;
+    const colorProp = turboActivo ? paletaActual().neon : paletaActual().propulsor;
     vec3.set(direccionEscape, Math.sin(anguloCuerpo), 0, Math.cos(anguloCuerpo)); // hacia atrás
     nodosEscape.forEach((nodoEsc, idx) => {
       const em = emisoresPropulsor[idx];
       mat4.getTranslation(em.posicion, nodoEsc.matrizMundo);
-      em.tasaEmision = turboActivo ? 85 : 18;
+      em.tasaEmision = tasaBase + (260 - tasaBase) * intensidadTurbo;
+      em.escalaVelocidad = 1 + 1.6 * intensidadTurbo;
+      em.escalaTamano = 1 + 0.9 * intensidadTurbo;
       em.colorOverrideInicio = colorProp;
       em.direccionOverride = direccionEscape;
+      if (encendidoTurbo) em.emitirRafaga(25); // golpe de encendido
     });
     // La nube va un poco por delante del tanque, que es hacia donde mira la cámara
     vec3.set(
@@ -1156,7 +1173,9 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     gl.disable(gl.BLEND);
     gl.enable(gl.DEPTH_TEST);
     const aspect = canvas.width / canvas.height;
-    mat4.perspective(proj3D, Math.PI / 4, aspect, 0.1, 1000.0);
+    // El turbo abre un poco el campo de visión para dar sensación de velocidad
+    const fov = Math.PI / 4 + (camaraActual === 'CENITAL' ? 0 : 0.16 * intensidadTurbo);
+    mat4.perspective(proj3D, fov, aspect, 0.1, 1000.0);
     ff.setProjectionMatrix(proj3D);
 
     calcularVistaCamara(
@@ -1261,4 +1280,4 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   }
 
   requestAnimationFrame(loop);
-}
+}
