@@ -1,7 +1,8 @@
 // src/controles.ts
-// Manejo del teclado para la Fase 2.
+// Manejo del teclado.
 // - Mantenidas: WASD (chasis del tanque) y flechas (torreta y elevación del cañón).
-// - Pulsadas: Space (disparar), 1/2/3/F (fuerza), R (reiniciar), C (cámara), V (color).
+// - Pulsadas: Space (disparar), 1/2/3/F (fuerza), R (reiniciar), C (cámara), V (color),
+//   y las pruebas de la Fase 3: G (explosión), T (turbo), P (lluvia), B (vórtice), I (IA de drones).
 
 export const teclado = {
   W: false,

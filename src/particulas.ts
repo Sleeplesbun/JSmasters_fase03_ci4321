@@ -1,13 +1,14 @@
 // src/particulas.ts
 // Sistema de partículas genérico estilo Shuriken (Unity) con:
-// - Object pooling pre-asignado (cero asignaciones de memoria en el ciclo de render).
-// - Billboards esféricos reales alineados en los 3 ejes con la matriz de vista.
-// - Sprites procedurales en canvas (chispa, humo, gota, orbe).
+// - Object pooling: las partículas se crean una sola vez y se reutilizan.
+// - Billboards esféricos reales alineados con la matriz de vista.
+// - Dibujo por lotes: todas las partículas van en un solo buffer dinámico.
+// - Sprites procedurales en un atlas (chispa, humo, gota, orbe).
 // - Interpolaciones no lineales de tamaño y opacidad a lo largo del tiempo de vida.
 
 import { mat4, vec3 } from 'gl-matrix';
 import type { ReadonlyMat4, ReadonlyVec3 } from 'gl-matrix';
-import { FixedFunction, TEXTURE_UNIT } from './vendor/ff/ff';
+import { ATTRIB, FixedFunction, TEXTURE_UNIT } from './vendor/ff/ff';
 import { usarTextura } from './texturas';
 import { CurvaEasing, easeOutCubic, linear } from './easing';
 
@@ -37,6 +38,9 @@ export interface ConfigEmisor {
   velocidadMax: number;
   direccionBase?: [number, number, number];
   dispersion?: number; // radianes (0 = haz recto, Math.PI = esfera completa)
+  // true: reparte las partículas entre la posición anterior del emisor y la actual, para que
+  // un emisor rápido deje una estela continua y no grupos separados en cada cuadro
+  interpolarMovimiento?: boolean;
 
   rotacionInicialMin?: number;
   rotacionInicialMax?: number;
@@ -55,11 +59,12 @@ export interface ConfigEmisor {
   colorFin: ColorRGBA;
   curvaAlfa?: CurvaEasing;
 
-  textura: WebGLTexture;
+  sprite: TipoSpriteParticula;
   aditivo?: boolean;
 }
 
 interface Particula {
+  readonly cfg: ConfigEmisor;
   activa: boolean;
   pos: vec3;
   vel: vec3;
@@ -67,8 +72,6 @@ interface Particula {
   vida: number;
   rotacion: number;
   velAngular: number;
-  tamanoIni: number;
-  tamanoFin: number;
   colorIni: ColorRGBA;
   colorFin: ColorRGBA;
   distCamara2: number;
@@ -78,63 +81,76 @@ function rangoAleatorio(min: number, max: number): number {
   return min + Math.random() * (max - min);
 }
 
-/**
- * Genera texturas procedurales RGBA para partículas en un canvas 2D offscreen.
- * Se suben de forma síncrona a WebGL2 con filtrado lineal y CLAMP_TO_EDGE.
- */
-export function crearSpriteParticula(
-  gl: WebGL2RenderingContext,
-  tipo: TipoSpriteParticula,
-): WebGLTexture {
-  const size = 64;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
+// ─── Atlas de sprites ───────────────────────────────────────────────
+// Los 4 sprites comparten una sola textura de 2×2 celdas. Así todas las partículas se pueden
+// dibujar juntas sin cambiar de textura entre un emisor y otro.
+const TAMANO_CELDA = 64;
+const CELDA_SPRITE: Record<TipoSpriteParticula, [number, number]> = {
+  chispa: [0, 0],
+  humo: [1, 0],
+  gota: [0, 1],
+  orbe: [1, 1],
+};
+
+/** Dibuja un sprite blanco en el canvas, dentro del cuadro que empieza en (x0, y0). */
+function dibujarSprite(ctx: CanvasRenderingContext2D, tipo: TipoSpriteParticula, x0: number, y0: number): void {
+  const size = TAMANO_CELDA;
   const half = size / 2;
+  const cx = x0 + half;
+  const cy = y0 + half;
 
-  ctx.clearRect(0, 0, size, size);
-
-  if (tipo === 'chispa') {
-    const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
-    grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
-    grad.addColorStop(0.25, 'rgba(255, 255, 255, 0.9)');
-    grad.addColorStop(0.6, 'rgba(255, 255, 255, 0.25)');
-    grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, size, size);
-  } else if (tipo === 'humo') {
-    const grad = ctx.createRadialGradient(half, half, 2, half, half, half);
-    grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.75)');
-    grad.addColorStop(0.5, 'rgba(255, 255, 255, 0.35)');
-    grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, size, size);
-  } else if (tipo === 'gota') {
-    const grad = ctx.createLinearGradient(half, 0, half, size);
+  if (tipo === 'gota') {
+    const grad = ctx.createLinearGradient(cx, y0, cx, y0 + size);
     grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
     grad.addColorStop(0.3, 'rgba(255, 255, 255, 0.75)');
     grad.addColorStop(0.85, 'rgba(255, 255, 255, 0.95)');
     grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
     ctx.fillStyle = grad;
-    ctx.fillRect(half - 2, 2, 4, size - 4);
+    ctx.fillRect(cx - 2, y0 + 2, 4, size - 4);
+    return;
+  }
+
+  const grad = ctx.createRadialGradient(cx, cy, tipo === 'chispa' ? 0 : 2, cx, cy, half);
+  if (tipo === 'chispa') {
+    grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+    grad.addColorStop(0.25, 'rgba(255, 255, 255, 0.9)');
+    grad.addColorStop(0.6, 'rgba(255, 255, 255, 0.25)');
+  } else if (tipo === 'humo') {
+    grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.75)');
+    grad.addColorStop(0.5, 'rgba(255, 255, 255, 0.35)');
   } else {
     // 'orbe': anillo energético con núcleo brillante
-    const grad = ctx.createRadialGradient(half, half, 2, half, half, half);
     grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
     grad.addColorStop(0.35, 'rgba(255, 255, 255, 0.2)');
     grad.addColorStop(0.68, 'rgba(255, 255, 255, 0.85)');
     grad.addColorStop(0.85, 'rgba(255, 255, 255, 0.2)');
-    grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, size, size);
+  }
+  grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(x0, y0, size, size);
+}
+
+/**
+ * Genera el atlas en un canvas 2D y lo sube a la GPU con alfa premultiplicado
+ * (rgb ya multiplicado por alfa), que es lo que necesita la mezcla de SistemaParticulas.
+ */
+function crearAtlasSprites(gl: WebGL2RenderingContext): WebGLTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = TAMANO_CELDA * 2;
+  canvas.height = TAMANO_CELDA * 2;
+  const ctx = canvas.getContext('2d')!;
+  for (const tipo of Object.keys(CELDA_SPRITE) as TipoSpriteParticula[]) {
+    const [col, fila] = CELDA_SPRITE[tipo];
+    dibujarSprite(ctx, tipo, col * TAMANO_CELDA, fila * TAMANO_CELDA);
   }
 
   gl.activeTexture(gl.TEXTURE0 + TEXTURE_UNIT);
   const textura = gl.createTexture()!;
   gl.bindTexture(gl.TEXTURE_2D, textura);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -150,13 +166,18 @@ export class EmisorParticulas {
   tasaEmision: number;
   colorOverrideInicio: ColorRGBA | null = null;
   colorOverrideFin: ColorRGBA | null = null;
+  // Reemplaza a cfg.direccionBase en emisores que giran (p. ej. los propulsores del tanque)
+  direccionOverride: vec3 | null = null;
 
   private readonly pool: Particula[];
   private readonly cfg: ConfigEmisor;
   private acumuladorEmision = 0;
   private indiceBusqueda = 0;
 
-  // Vectores auxiliares reutilizables (cero asignaciones en runtime)
+  private readonly posAnterior = vec3.create();
+
+  // Vectores auxiliares reutilizables
+  private readonly origenTemp = vec3.create();
   private readonly dirTemp = vec3.create();
   private readonly relTemp = vec3.create();
 
@@ -167,6 +188,7 @@ export class EmisorParticulas {
     this.tasaEmision = cfg.tasaEmision;
 
     this.pool = Array.from({ length: cfg.maxParticulas }, () => ({
+      cfg,
       activa: false,
       pos: vec3.create(),
       vel: vec3.create(),
@@ -174,8 +196,6 @@ export class EmisorParticulas {
       vida: 1,
       rotacion: 0,
       velAngular: 0,
-      tamanoIni: 1,
-      tamanoFin: 1,
       colorIni: [1, 1, 1, 1],
       colorFin: [1, 1, 1, 0],
       distCamara2: 0,
@@ -196,7 +216,7 @@ export class EmisorParticulas {
 
   private generarDireccion(out: vec3): void {
     const disp = this.cfg.dispersion ?? Math.PI;
-    const base = this.cfg.direccionBase;
+    const base = this.direccionOverride ?? this.cfg.direccionBase;
 
     if (!base || disp >= Math.PI * 0.99) {
       // Dirección esférica uniforme
@@ -275,13 +295,12 @@ export class EmisorParticulas {
       this.cfg.velocidadAngularMax ?? 1.5,
     );
 
-    p.tamanoIni = this.cfg.tamanoInicio;
-    p.tamanoFin = this.cfg.tamanoFin;
-
     const cIni = this.colorOverrideInicio ?? this.cfg.colorInicio;
     const cFin = this.colorOverrideFin ?? this.cfg.colorFin;
-    p.colorIni = [cIni[0], cIni[1], cIni[2], cIni[3]];
-    p.colorFin = [cFin[0], cFin[1], cFin[2], cFin[3]];
+    for (let i = 0; i < 4; i++) {
+      p.colorIni[i] = cIni[i];
+      p.colorFin[i] = cFin[i];
+    }
   }
 
   /** Dispara una ráfaga instantánea de `cantidad` partículas (ideal para explosiones y pruebas). */
@@ -294,15 +313,29 @@ export class EmisorParticulas {
     }
   }
 
+  /** Mueve el emisor sin dejar estela entre su posición anterior y la nueva. */
+  reubicar(posicion: ReadonlyVec3): void {
+    vec3.copy(this.posicion, posicion);
+    vec3.copy(this.posAnterior, posicion);
+  }
+
   actualizar(dt: number): void {
     if (this.activa && this.tasaEmision > 0) {
       this.acumuladorEmision += this.tasaEmision * dt;
-      while (this.acumuladorEmision >= 1) {
-        this.acumuladorEmision -= 1;
+      const total = Math.floor(this.acumuladorEmision);
+      this.acumuladorEmision -= total;
+      for (let i = 1; i <= total; i++) {
         const p = this.obtenerLibre();
-        if (p) this.inicializarParticula(p, this.posicion);
+        if (!p) break;
+        if (this.cfg.interpolarMovimiento) {
+          vec3.lerp(this.origenTemp, this.posAnterior, this.posicion, i / total);
+          this.inicializarParticula(p, this.origenTemp);
+        } else {
+          this.inicializarParticula(p, this.posicion);
+        }
       }
     }
+    vec3.copy(this.posAnterior, this.posicion);
 
     const grav = this.cfg.gravedad ?? 0;
     const arrastre = this.cfg.arrastre ?? 0;
@@ -351,102 +384,78 @@ export class EmisorParticulas {
     }
   }
 
-  renderizar(
-    gl: WebGL2RenderingContext,
-    ff: FixedFunction,
-    vaoQuad: WebGLVertexArrayObject,
-    posCamara: ReadonlyVec3,
-    camRight: ReadonlyVec3,
-    camUp: ReadonlyVec3,
-    camBack: ReadonlyVec3,
-    matrizModeloScratch: mat4,
-    colorScratch: ColorRGBA,
-  ): void {
-    // Recolectar activas y ordenar del más lejano al más cercano para mezcla transparente limpia
-    const activas: Particula[] = [];
+  /** Agrega a `lista` las partículas vivas, con su distancia horizontal a la cámara. */
+  recolectar(lista: Particula[], posCamara: ReadonlyVec3): void {
     for (const p of this.pool) {
       if (!p.activa) continue;
       const dx = p.pos[0] - posCamara[0];
-      const dy = p.pos[1] - posCamara[1];
       const dz = p.pos[2] - posCamara[2];
-      p.distCamara2 = dx * dx + dy * dy + dz * dz;
-      activas.push(p);
-    }
-
-    if (activas.length === 0) return;
-    activas.sort((a, b) => b.distCamara2 - a.distCamara2);
-
-    if (this.cfg.aditivo) {
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-    } else {
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    }
-
-    usarTextura(gl, this.cfg.textura);
-    gl.bindVertexArray(vaoQuad);
-
-    const curvaTam = this.cfg.curvaTamano ?? easeOutCubic;
-    const curvaAlf = this.cfg.curvaAlfa ?? linear;
-
-    for (const p of activas) {
-      const u = Math.min(1, p.edad / p.vida);
-      const kTam = curvaTam(u);
-      const kAlf = curvaAlf(u);
-
-      const escala = p.tamanoIni + (p.tamanoFin - p.tamanoIni) * kTam;
-      if (escala <= 0.0001) continue;
-
-      colorScratch[0] = p.colorIni[0] + (p.colorFin[0] - p.colorIni[0]) * u;
-      colorScratch[1] = p.colorIni[1] + (p.colorFin[1] - p.colorIni[1]) * u;
-      colorScratch[2] = p.colorIni[2] + (p.colorFin[2] - p.colorIni[2]) * u;
-      colorScratch[3] = p.colorIni[3] + (p.colorFin[3] - p.colorIni[3]) * kAlf;
-
-      // Billboard esférico: alinea los ejes X e Y del quad con la cámara en 3D + rotación propia
-      const c = Math.cos(p.rotacion);
-      const s = Math.sin(p.rotacion);
-
-      const rx = (camRight[0] * c + camUp[0] * s) * escala;
-      const ry = (camRight[1] * c + camUp[1] * s) * escala;
-      const rz = (camRight[2] * c + camUp[2] * s) * escala;
-
-      const ux = (-camRight[0] * s + camUp[0] * c) * escala;
-      const uy = (-camRight[1] * s + camUp[1] * c) * escala;
-      const uz = (-camRight[2] * s + camUp[2] * c) * escala;
-
-      matrizModeloScratch[0] = rx;
-      matrizModeloScratch[1] = ry;
-      matrizModeloScratch[2] = rz;
-      matrizModeloScratch[3] = 0;
-
-      matrizModeloScratch[4] = ux;
-      matrizModeloScratch[5] = uy;
-      matrizModeloScratch[6] = uz;
-      matrizModeloScratch[7] = 0;
-
-      matrizModeloScratch[8] = camBack[0];
-      matrizModeloScratch[9] = camBack[1];
-      matrizModeloScratch[10] = camBack[2];
-      matrizModeloScratch[11] = 0;
-
-      matrizModeloScratch[12] = p.pos[0];
-      matrizModeloScratch[13] = p.pos[1];
-      matrizModeloScratch[14] = p.pos[2];
-      matrizModeloScratch[15] = 1;
-
-      ff.setModelMatrix(matrizModeloScratch);
-      ff.setColor(colorScratch);
-      ff.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+      p.distCamara2 = dx * dx + dz * dz;
+      lista.push(p);
     }
   }
 }
 
+// Vértice intercalado: posición (3) + UV (2) + color RGBA (4), todo en floats
+const FLOATS_POR_VERTICE = 9;
+const BYTES_POR_VERTICE = FLOATS_POR_VERTICE * 4;
+const VERTICES_POR_PARTICULA = 4;
+const INDICES_POR_PARTICULA = 6;
+// Esquinas del quad en el mismo orden que buildQuad
+const ESQUINAS: [number, number][] = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+const MATRIZ_IDENTIDAD = mat4.create();
+
+function masLejanaPrimero(a: Particula, b: Particula): number {
+  return b.distCamara2 - a.distCamara2;
+}
+
+/**
+ * Administra los emisores y los dibuja por lotes: en cada cuadro, todas las partículas vivas se
+ * escriben en un único buffer dinámico y se dibujan con muy pocos draw calls.
+ *
+ * Mezcla: gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA) con colores premultiplicados por su alfa.
+ *   resultado = rgb·a + fondo·(1 − alfaSalida)
+ * Con alfaSalida = a es transparencia normal; con alfaSalida = 0 es mezcla aditiva. Así los dos
+ * tipos de partículas conviven en el mismo lote sin cambiar el estado de WebGL.
+ */
 export class SistemaParticulas {
   private readonly emisores: EmisorParticulas[] = [];
-  private readonly camRight = vec3.create();
-  private readonly camUp = vec3.create();
-  private readonly camBack = vec3.create();
-  private readonly matrizScratch = mat4.create();
-  private readonly colorScratch: ColorRGBA = [1, 1, 1, 1];
+  private readonly atlas: WebGLTexture;
+  private readonly vao: WebGLVertexArrayObject;
+  private readonly bufferVertices: WebGLBuffer;
+  private readonly datos: Float32Array;
+
+  // Partículas vivas del cuadro, de la más lejana a la más cercana (el arreglo se reutiliza)
+  private readonly vivas: Particula[] = [];
+  private siguiente = 0; // primera partícula de `vivas` que aún no se ha dibujado en este cuadro
+
+  constructor(gl: WebGL2RenderingContext, private readonly capacidad = 2000) {
+    this.atlas = crearAtlasSprites(gl);
+    this.datos = new Float32Array(capacidad * VERTICES_POR_PARTICULA * FLOATS_POR_VERTICE);
+
+    this.vao = gl.createVertexArray()!;
+    gl.bindVertexArray(this.vao);
+
+    this.bufferVertices = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.bufferVertices);
+    gl.bufferData(gl.ARRAY_BUFFER, this.datos.byteLength, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(ATTRIB.POSITION);
+    gl.vertexAttribPointer(ATTRIB.POSITION, 3, gl.FLOAT, false, BYTES_POR_VERTICE, 0);
+    gl.enableVertexAttribArray(ATTRIB.UV);
+    gl.vertexAttribPointer(ATTRIB.UV, 2, gl.FLOAT, false, BYTES_POR_VERTICE, 3 * 4);
+    gl.enableVertexAttribArray(ATTRIB.COLOR);
+    gl.vertexAttribPointer(ATTRIB.COLOR, 4, gl.FLOAT, false, BYTES_POR_VERTICE, 5 * 4);
+
+    // Los índices nunca cambian: dos triángulos por partícula
+    const indices = new Uint16Array(capacidad * INDICES_POR_PARTICULA);
+    for (let i = 0; i < capacidad; i++) {
+      const v = i * VERTICES_POR_PARTICULA;
+      indices.set([v, v + 1, v + 2, v, v + 2, v + 3], i * INDICES_POR_PARTICULA);
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()!);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+  }
 
   agregarEmisor(emisor: EmisorParticulas): EmisorParticulas {
     this.emisores.push(emisor);
@@ -459,33 +468,100 @@ export class SistemaParticulas {
     }
   }
 
-  renderizar(
-    gl: WebGL2RenderingContext,
-    ff: FixedFunction,
-    vaoQuad: WebGLVertexArrayObject,
-    view3D: ReadonlyMat4,
-    posCamara: ReadonlyVec3,
-  ): void {
-    // Extraer los 3 ejes ortonormales de la cámara desde la transpuesta de R_view
-    vec3.set(this.camRight, view3D[0], view3D[4], view3D[8]);
-    vec3.set(this.camUp, view3D[1], view3D[5], view3D[9]);
-    vec3.set(this.camBack, view3D[2], view3D[6], view3D[10]);
+  /**
+   * Primer paso del dibujo: junta las partículas vivas, las ordena de lejos a cerca, arma sus
+   * billboards y sube todo a la GPU en una sola operación.
+   */
+  preparar(gl: WebGL2RenderingContext, view3D: ReadonlyMat4, posCamara: ReadonlyVec3): void {
+    this.vivas.length = 0;
+    this.siguiente = 0;
+    for (const e of this.emisores) e.recolectar(this.vivas, posCamara);
+    this.vivas.sort(masLejanaPrimero);
+    if (this.vivas.length > this.capacidad) this.vivas.length = this.capacidad;
+    if (this.vivas.length === 0) return;
 
-    for (const e of this.emisores) {
-      e.renderizar(
-        gl,
-        ff,
-        vaoQuad,
-        posCamara,
-        this.camRight,
-        this.camUp,
-        this.camBack,
-        this.matrizScratch,
-        this.colorScratch,
-      );
+    for (let i = 0; i < this.vivas.length; i++) this.escribirBillboard(this.vivas[i], i, view3D);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.bufferVertices);
+    gl.bufferSubData(
+      gl.ARRAY_BUFFER, 0, this.datos, 0,
+      this.vivas.length * VERTICES_POR_PARTICULA * FLOATS_POR_VERTICE,
+    );
+  }
+
+  /**
+   * Billboard esférico: el quad se arma sobre los ejes X (derecha) e Y (arriba) de la cámara, que
+   * son las dos primeras filas de la matriz de vista, y por eso siempre la mira de frente.
+   * Luego se suma la rotación propia de la partícula dentro de ese plano.
+   */
+  private escribirBillboard(p: Particula, indice: number, view: ReadonlyMat4): void {
+    const cfg = p.cfg;
+    const u = Math.min(1, p.edad / p.vida);
+    const kTam = (cfg.curvaTamano ?? easeOutCubic)(u);
+    const kAlfa = (cfg.curvaAlfa ?? linear)(u);
+
+    const escala = Math.max(0, cfg.tamanoInicio + (cfg.tamanoFin - cfg.tamanoInicio) * kTam);
+    const c = Math.cos(p.rotacion) * escala;
+    const s = Math.sin(p.rotacion) * escala;
+
+    // derecha = (view[0], view[4], view[8]), arriba = (view[1], view[5], view[9])
+    const rx = view[0] * c + view[1] * s;
+    const ry = view[4] * c + view[5] * s;
+    const rz = view[8] * c + view[9] * s;
+    const ux = view[1] * c - view[0] * s;
+    const uy = view[5] * c - view[4] * s;
+    const uz = view[9] * c - view[8] * s;
+
+    // Color premultiplicado; el alfa de salida decide entre mezcla normal y aditiva
+    const alfa = p.colorIni[3] + (p.colorFin[3] - p.colorIni[3]) * kAlfa;
+    const r = (p.colorIni[0] + (p.colorFin[0] - p.colorIni[0]) * u) * alfa;
+    const g = (p.colorIni[1] + (p.colorFin[1] - p.colorIni[1]) * u) * alfa;
+    const b = (p.colorIni[2] + (p.colorFin[2] - p.colorIni[2]) * u) * alfa;
+    const alfaSalida = cfg.aditivo ? 0 : alfa;
+
+    // La textura se sube volteada: la fila 0 del canvas (arriba) queda en la mitad superior de v
+    const [col, fila] = CELDA_SPRITE[cfg.sprite];
+    const u0 = col * 0.5;
+    const v0 = (1 - fila) * 0.5;
+
+    let k = indice * VERTICES_POR_PARTICULA * FLOATS_POR_VERTICE;
+    const d = this.datos;
+    for (const [ex, ey] of ESQUINAS) {
+      d[k++] = p.pos[0] + rx * ex + ux * ey;
+      d[k++] = p.pos[1] + ry * ex + uy * ey;
+      d[k++] = p.pos[2] + rz * ex + uz * ey;
+      d[k++] = u0 + (ex + 0.5) * 0.5;
+      d[k++] = v0 + (ey + 0.5) * 0.5;
+      d[k++] = r;
+      d[k++] = g;
+      d[k++] = b;
+      d[k++] = alfaSalida;
     }
+  }
 
-    // Restaurar modo de mezcla estándar para las pasadas posteriores
+  /**
+   * Dibuja, en un solo draw call, las partículas pendientes que están más lejos que
+   * `distancia2` (distancia horizontal a la cámara, al cuadrado). Permite intercalarlas con las
+   * palmeras en orden de lejos a cerca. Con -1 dibuja todas las que falten.
+   */
+  dibujarMasLejanas(gl: WebGL2RenderingContext, ff: FixedFunction, distancia2: number): void {
+    const inicio = this.siguiente;
+    let fin = inicio;
+    while (fin < this.vivas.length && this.vivas[fin].distCamara2 > distancia2) fin++;
+    if (fin === inicio) return;
+    this.siguiente = fin;
+
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    usarTextura(gl, this.atlas);
+    ff.setModelMatrix(MATRIZ_IDENTIDAD); // los vértices ya están en coordenadas del mundo
+    gl.bindVertexArray(this.vao);
+    ff.drawElements(
+      gl.TRIANGLES,
+      (fin - inicio) * INDICES_POR_PARTICULA,
+      gl.UNSIGNED_SHORT,
+      inicio * INDICES_POR_PARTICULA * 2, // bytes: cada índice ocupa 2
+    );
+    // Se restaura la mezcla estándar para lo que se dibuje después
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
 }

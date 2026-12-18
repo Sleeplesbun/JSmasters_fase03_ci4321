@@ -1,6 +1,6 @@
-# Fase 02: Movilidad e interfaces
+# Fase 03: Partículas
 
-Juego de tanques en 3D con estética cyberpunk, hecho con WebGL2 y TypeScript para Computación Gráfica I (CI4321). Todo se dibuja con el módulo FixedFunction v1.2 del curso, incluida la interfaz.
+Juego de tanques en 3D con estética cyberpunk, hecho con WebGL2 y TypeScript para Computación Gráfica I (CI4321). Todo se dibuja con el módulo FixedFunction v1.2 del curso, incluidas la interfaz y las partículas.
 
 ## Integrantes
 
@@ -43,11 +43,41 @@ Necesitas [Node.js](https://nodejs.org) 20.19 o más reciente.
 | M | Enciende / apaga la música |
 | R | Reinicia el juego |
 
+### Teclas para probar los efectos de la Fase 3
+
+| Tecla | Qué hace |
+|---|---|
+| G | Detona una explosión delante del tanque |
+| T | Activa el turbo de los propulsores por un momento (también se intensifican al moverse) |
+| P | Enciende / apaga la lluvia |
+| B | Lleva el vórtice de energía frente al tanque y lanza una ráfaga |
+| I | Enciende / apaga la inteligencia artificial de los drones |
+
 Si el tanque sale del terreno, cae por gravedad y el juego se reinicia.
+
+## Partículas
+
+Todos los efectos usan el mismo sistema (`src/particulas.ts`) con distintos parámetros por emisor:
+
+| Familia | Efectos | Cómo verlo |
+|---|---|---|
+| Ráfagas balísticas y de impulso | Explosiones, chispas y fogonazo del cañón | Espacio o G |
+| Estelas y movimiento anclado | Estela del proyectil y propulsores del tanque | Espacio, WASD o T |
+| Clima ambiental y continuo | Lluvia de neón | Activa al inicio; P la alterna |
+| Enjambres y campos atractores | Vórtice de energía que cae en espiral hacia su centro | Activo al inicio; B lo acerca |
+
+- **Billboards esféricos**: cada partícula se arma sobre los ejes de la cámara y siempre la mira de frente.
+- **Dibujo por lotes**: todas las partículas comparten un buffer y un atlas de sprites, y se dibujan en orden junto con las palmeras.
+
+## Extras
+
+- **Interpolaciones no lineales** (`src/easing.ts`): Cubic en las transiciones de cámara, Elastic en el retroceso del cañón, Bounce en el puntaje y Back en las partículas del vórtice.
+- **Steering behaviors cinemáticos** (`src/steering.ts`): los drones patrullan (Wander), evaden al tanque y a los proyectiles (Evade) y regulan su altura (Arrive).
 
 ## Créditos
 
 - **FixedFunction v1.2**: módulo del curso, del repositorio [computer-graphics-usb](https://github.com/jorge-codes/computer-graphics-usb).
 - **Fuente**: *BoldPixels Font by Yūki (@YukiPixels)*, licencia [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Disponible en [yukipixels.itch.io/boldpixels](https://yukipixels.itch.io/boldpixels).
 - **Texturas y sprites** (suelo, muros, cajas, blindaje, palmeras, arbustos y cielo): creados por el equipo con el script `herramientas/generar_texturas.py` (Python, NumPy y Pillow). Para volver a generarlas: `python herramientas/generar_texturas.py src/assets/texturas`.
+- **Sprites de partículas**: generados por código en `src/particulas.ts`.
 - **Música** (`public/audio/arasaka.mp3`): https://www.youtube.com/watch?v=6kyFCOVT4Zc

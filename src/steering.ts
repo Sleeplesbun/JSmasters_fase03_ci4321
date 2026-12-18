@@ -47,7 +47,7 @@ export function actualizarSteeringDrones(
 ): void {
   const VEL_PATRULLA = 4.2;
   const VEL_MAXIMA = 11.5;
-  const GIRO_MAX_WANDER = 2.6;
+  const GIRO_MAX_WANDER = 10;
   const RADIO_DETECCION_TANQUE = 15.0;
   const RADIO_DETECCION_BALA = 14.0;
 
@@ -68,11 +68,13 @@ export function actualizarSteeringDrones(
     dron.anguloWander += aleatorioBinomial() * GIRO_MAX_WANDER * dt;
     let vx = -Math.sin(dron.anguloWander) * VEL_PATRULLA;
     let vz = -Math.cos(dron.anguloWander) * VEL_PATRULLA;
+    let evadiendo = false;
 
     // Contención suave dentro de los límites de la arena
     const margen = ctx.limiteArena - 6;
     if (Math.abs(dron.pos[0]) > margen || Math.abs(dron.pos[2]) > margen) {
-      const angCentro = Math.atan2(-dron.pos[0], -dron.pos[2]);
+      // El frente del dron es (-sin, -cos), así que el rumbo hacia el centro (-x, -z) es atan2(x, z)
+      const angCentro = Math.atan2(dron.pos[0], dron.pos[2]);
       dron.anguloWander = angCentro;
       vx = -Math.sin(angCentro) * VEL_PATRULLA * 1.3;
       vz = -Math.cos(angCentro) * VEL_PATRULLA * 1.3;
@@ -84,6 +86,7 @@ export function actualizarSteeringDrones(
     const distTanque = Math.hypot(dxTanque, dzTanque);
 
     if (distTanque < RADIO_DETECCION_TANQUE && distTanque > 0.001) {
+      evadiendo = true;
       const urgencia = 1 - distTanque / RADIO_DETECCION_TANQUE;
       vx += (dxTanque / distTanque) * VEL_MAXIMA * urgencia;
       vz += (dzTanque / distTanque) * VEL_MAXIMA * urgencia;
@@ -92,6 +95,7 @@ export function actualizarSteeringDrones(
     if (ctx.balaActiva) {
       const distBala = vec3.distance(dron.pos, ctx.posBala);
       if (distBala < RADIO_DETECCION_BALA) {
+        evadiendo = true;
         const rapidezBala = vec3.length(ctx.velBala);
         const tiempoPred = rapidezBala > 0.1 ? Math.min(0.6, distBala / rapidezBala) : 0.2;
         vec3.scaleAndAdd(vecPrediccion, ctx.posBala, ctx.velBala, tiempoPred);
@@ -100,7 +104,8 @@ export function actualizarSteeringDrones(
         const ez = dron.pos[2] - vecPrediccion[2];
         const lenE = Math.hypot(ex, ez);
         if (lenE > 0.001) {
-          const factorEvasion = (1 - distBala / RADIO_DETECCION_BALA) * 1.4;
+          // 0.2: esquivan, pero un tiro bien apuntado puede acertar (con 1.4 eran casi imposibles)
+          const factorEvasion = (1 - distBala / RADIO_DETECCION_BALA) * 0.2;
           vx += (ex / lenE) * VEL_MAXIMA * factorEvasion;
           vz += (ez / lenE) * VEL_MAXIMA * factorEvasion;
         }
@@ -131,8 +136,8 @@ export function actualizarSteeringDrones(
     for (const obs of ctx.obstaculos) {
       if (!obs.activo) continue;
       if (colisionEsferaAABB(dron.pos, ctx.radioDron + 0.3, obs.caja)) {
-        const cx = (obs.caja.min[0] + obs.caja.max[0]) * 0.5;
-        const cz = (obs.caja.min[2] + obs.caja.max[2]) * 0.5;
+        const cx = (obs.caja.minX + obs.caja.maxX) * 0.5;
+        const cz = (obs.caja.minZ + obs.caja.maxZ) * 0.5;
         vec3.set(vecEmpuje, dron.pos[0] - cx, 0, dron.pos[2] - cz);
         const l = vec3.length(vecEmpuje);
         if (l > 0.001) {
@@ -148,7 +153,9 @@ export function actualizarSteeringDrones(
     const velHoriz = Math.hypot(dron.vel[0], dron.vel[2]);
     if (velHoriz > 0.25) {
       dron.orientacionY = Math.atan2(-dron.vel[0], -dron.vel[2]);
-      dron.anguloWander = dron.orientacionY;
+      // Tras evadir, el patrullaje sigue en la dirección de escape. En patrullaje normal NO se
+      // copia: la velocidad va suavizada y borraría casi todo el giro aleatorio de Wander.
+      if (evadiendo) dron.anguloWander = dron.orientacionY;
     }
 
     dron.nodo.posicion[0] = dron.pos[0];

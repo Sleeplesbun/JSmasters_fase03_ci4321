@@ -3,6 +3,7 @@
 // interpolaciones no lineales (Cubic, Elastic, Bounce, Back) y steering behaviors cinemáticos.
 
 import { mat4, vec3 } from 'gl-matrix';
+import type { ReadonlyVec3 } from 'gl-matrix';
 import { ATTRIB, createFixedFunction, LIGHTING, TEXTURE_2D } from './vendor/ff/ff';
 import { Geometry, buildPlane, buildBox, buildSphere, buildQuad, buildWedge, buildMuro } from './geometria';
 import { crearTexturaColor, cargarTextura, usarTextura } from './texturas';
@@ -22,11 +23,7 @@ import { TipoCamara, NOMBRE_CAMARA, siguienteCamara, calcularVistaCamara } from 
 import { AABB, crearAABB, colisionAABB, colisionEsferaAABB } from './colisiones';
 import { iniciarMusica, alternarMusica } from './audio';
 import { crearSistemaLaser } from './laser';
-import {
-  SistemaParticulas,
-  EmisorParticulas,
-  crearSpriteParticula,
-} from './particulas';
+import { SistemaParticulas, EmisorParticulas } from './particulas';
 import { easeOutCubic, easeOutElastic, easeOutBounce, easeOutBack, linear } from './easing';
 import { DronIA, actualizarSteeringDrones } from './steering';
 
@@ -124,7 +121,8 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   if (!ctx) throw new Error('WebGL2 no está disponible.');
   const gl: WebGL2RenderingContext = ctx;
 
-  const ff = createFixedFunction(gl, { debug: true });
+  // La validación de la FF revisa errores en cada dibujo: solo se usa con `npm run dev`
+  const ff = createFixedFunction(gl, { debug: import.meta.env.DEV });
   ff.disable(LIGHTING);
   ff.enable(TEXTURE_2D);
   const texturaBlanca = crearTexturaColor(gl);
@@ -139,12 +137,6 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   const texCieloArriba = cargarTextura(gl, urlCieloArriba, { mipmaps: true });
   const texBlindaje = cargarTextura(gl, urlBlindaje, { mipmaps: true });
 
-  // Sprites procedurales para el sistema de partículas
-  const spriteChispa = crearSpriteParticula(gl, 'chispa');
-  const spriteHumo = crearSpriteParticula(gl, 'humo');
-  const spriteGota = crearSpriteParticula(gl, 'gota');
-  const spriteOrbe = crearSpriteParticula(gl, 'orbe');
-
   const BLANCO: ColorRGBA = [1, 1, 1, 1];
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.05, 0.06, 0.13, 1.0);
@@ -156,6 +148,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   const GRAVEDAD = 9.8;
   const FUERZAS = [0, 14, 19, 24];
   const PASO_FISICA = 1 / 120;
+  const DISTANCIA_MIN_ESTELA = 8;
   const TANQUE_AABB_TAMANO: [number, number, number] = [3.6, 1.5, 3.6];
 
   // ─── Geometrías en la GPU ───────────────────────────────────────────
@@ -223,6 +216,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   let camaraActual: TipoCamara = 'TERCERA_PERSONA';
   const posCamara = vec3.create();
   const posTanqueVec = vec3.create();
+  const direccionEscape = vec3.create();
 
   const paletaActual = () => PALETAS_TANQUE[indicePaleta];
 
@@ -443,7 +437,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   mallaBalaReposo.dibujar = dibujarEsfera(() => paletaActual().neon);
 
   // ─── Sistema de Partículas (4 Familias con Billboards Esféricos) ─────
-  const sistemaParticulas = new SistemaParticulas();
+  const sistemaParticulas = new SistemaParticulas(gl);
 
   // FAMILIA 1: Ráfagas balísticas y de impulso (explosiones + fogonazo de disparo)
   const emisorExplosionNucleo = sistemaParticulas.agregarEmisor(
@@ -466,7 +460,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       colorInicio: [1.0, 0.92, 0.35, 1.0],
       colorFin: [1.0, 0.12, 0.35, 0.0],
       curvaAlfa: linear,
-      textura: spriteChispa,
+      sprite: 'chispa',
       aditivo: true,
     }),
   );
@@ -491,7 +485,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       colorInicio: [0.0, 0.96, 1.0, 1.0],
       colorFin: [1.0, 0.35, 0.08, 0.0],
       curvaAlfa: linear,
-      textura: spriteChispa,
+      sprite: 'chispa',
       aditivo: true,
     }),
   );
@@ -500,25 +494,26 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   const emisorEstelaBala = sistemaParticulas.agregarEmisor(
     new EmisorParticulas({
       nombre: 'estela_proyectil',
-      maxParticulas: 160,
-      tasaEmision: 75,
+      maxParticulas: 220,
+      tasaEmision: 190,
       activa: false,
+      interpolarMovimiento: true,
       forma: 'esfera',
       radioForma: 0.12,
-      vidaMin: 0.25,
-      vidaMax: 0.48,
+      vidaMin: 0.5,
+      vidaMax: 0.9,
       velocidadMin: 0.3,
       velocidadMax: 1.4,
       dispersion: Math.PI,
       gravedad: 0.8,
       arrastre: 2.0,
-      tamanoInicio: 0.48,
-      tamanoFin: 0.04,
+      tamanoInicio: 0.95,
+      tamanoFin: 0.1,
       curvaTamano: easeOutCubic,
       colorInicio: [0.0, 0.94, 1.0, 0.95],
       colorFin: [1.0, 0.12, 0.55, 0.0],
       curvaAlfa: linear,
-      textura: spriteChispa,
+      sprite: 'chispa',
       aditivo: true,
     }),
   );
@@ -530,22 +525,23 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
         maxParticulas: 120,
         tasaEmision: 24,
         activa: true,
+        interpolarMovimiento: true,
         forma: 'esfera',
         radioForma: 0.16,
-        vidaMin: 0.22,
-        vidaMax: 0.45,
-        velocidadMin: 1.5,
-        velocidadMax: 4.5,
-        dispersion: 0.65,
+        vidaMin: 0.25,
+        vidaMax: 0.55,
+        velocidadMin: 4.0,
+        velocidadMax: 8.0,
+        dispersion: 0.22,
         gravedad: 0.5,
         arrastre: 3.0,
-        tamanoInicio: 0.45,
-        tamanoFin: 0.06,
+        tamanoInicio: 0.8,
+        tamanoFin: 0.1,
         curvaTamano: easeOutCubic,
         colorInicio: [1.0, 0.55, 0.12, 0.9],
         colorFin: [0.95, 0.15, 0.08, 0.0],
         curvaAlfa: linear,
-        textura: spriteChispa,
+        sprite: 'chispa',
         aditivo: true,
       }),
     ),
@@ -555,11 +551,11 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
   const emisorLluvia = sistemaParticulas.agregarEmisor(
     new EmisorParticulas({
       nombre: 'clima_lluvia_neon',
-      maxParticulas: 420,
-      tasaEmision: 210,
+      maxParticulas: 800,
+      tasaEmision: 520,
       activa: true,
       forma: 'caja',
-      extensionCaja: [38, 1, 38],
+      extensionCaja: [20, 1, 20],
       vidaMin: 1.0,
       vidaMax: 1.45,
       velocidadMin: 22.0,
@@ -571,13 +567,13 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       velocidadAngularMin: 0,
       velocidadAngularMax: 0,
       gravedad: -6.0,
-      tamanoInicio: 0.75,
-      tamanoFin: 0.75,
+      tamanoInicio: 1.1,
+      tamanoFin: 1.1,
       curvaTamano: linear,
-      colorInicio: [0.18, 0.92, 1.0, 0.48],
-      colorFin: [0.45, 0.75, 1.0, 0.15],
+      colorInicio: [0.35, 0.92, 1.0, 0.65],
+      colorFin: [0.45, 0.75, 1.0, 0.35],
       curvaAlfa: linear,
-      textura: spriteGota,
+      sprite: 'gota',
       aditivo: false,
     }),
   );
@@ -597,11 +593,12 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       velocidadMin: 0.4,
       velocidadMax: 1.2,
       dispersion: Math.PI,
-      arrastre: 1.4,
+      arrastre: 2.5,
       atractor: {
         activo: true,
-        fuerzaRadial: 8.5,
-        fuerzaTangencial: 16.0,
+        // La radial debe superar la fuerza centrífuga de la órbita; si no, la espiral se abre
+        fuerzaRadial: 16.0,
+        fuerzaTangencial: 6.0,
       },
       tamanoInicio: 0.22,
       tamanoFin: 0.55,
@@ -609,7 +606,7 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       colorInicio: [0.98, 0.92, 0.06, 0.95],
       colorFin: [0.0, 0.94, 1.0, 0.0],
       curvaAlfa: linear,
-      textura: spriteOrbe,
+      sprite: 'orbe',
       aditivo: true,
     }),
   );
@@ -681,7 +678,6 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
       b.distancia2 = dx * dx + dz * dz;
     }
     billboards.sort((a, b) => b.distancia2 - a.distancia2);
-    raizBillboards.hijos = billboards.map((b) => b.nodo);
     raizBillboards.actualizarMatrices();
   }
 
@@ -903,13 +899,15 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     balaDisponible = false;
     tiempoRetrocesoCanon = 0;
 
-    // Fogonazo balístico en la boca del cañón + activar estela del proyectil
+    // Fogonazo balístico en la boca del cañón + preparar la estela del proyectil.
+    // En primera persona la cámara está justo en la boca: el fogonazo taparía toda la pantalla.
     const colorNeon = paletaActual().neon;
-    emisorExplosionNucleo.emitirRafaga(8, bala.p0);
-    emisorExplosionChispas.emitirRafaga(18, bala.p0);
-    emisorEstelaBala.colorOverrideInicio = [...colorNeon];
-    vec3.copy(emisorEstelaBala.posicion, bala.p0);
-    emisorEstelaBala.activa = true;
+    if (camaraActual !== 'PRIMERA_PERSONA') {
+      emisorExplosionNucleo.emitirRafaga(8, bala.p0);
+      emisorExplosionChispas.emitirRafaga(18, bala.p0);
+    }
+    emisorEstelaBala.colorOverrideInicio = colorNeon;
+    emisorEstelaBala.reubicar(bala.p0);
   }
 
   function actualizarBala(dt: number) {
@@ -979,7 +977,10 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     nodoBalaVuelo.posicion[1] = bala.pos[1];
     nodoBalaVuelo.posicion[2] = bala.pos[2];
     vec3.copy(emisorEstelaBala.posicion, bala.pos);
-    emisorEstelaBala.activa = !balaDisponible;
+    // En primera persona la estela empieza cuando la bala ya se alejó de la cámara
+    const lejosDeCamara = camaraActual !== 'PRIMERA_PERSONA'
+      || vec3.distance(bala.pos, bala.p0) > DISTANCIA_MIN_ESTELA;
+    emisorEstelaBala.activa = !balaDisponible && lejosDeCamara;
   }
 
   iniciarControles();
@@ -1117,13 +1118,21 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
     // Sincronizar emisores anclados al tanque y al clima
     const turboActivo = enMovimiento || tiempoTurboManual > 0;
     const colorProp = paletaActual().propulsor;
+    vec3.set(direccionEscape, Math.sin(anguloCuerpo), 0, Math.cos(anguloCuerpo)); // hacia atrás
     nodosEscape.forEach((nodoEsc, idx) => {
       const em = emisoresPropulsor[idx];
       mat4.getTranslation(em.posicion, nodoEsc.matrizMundo);
       em.tasaEmision = turboActivo ? 85 : 18;
-      em.colorOverrideInicio = [...colorProp];
+      em.colorOverrideInicio = colorProp;
+      em.direccionOverride = direccionEscape;
     });
-    vec3.set(emisorLluvia.posicion, tanqueX, Math.max(22, tanqueY + 24), tanqueZ);
+    // La nube va un poco por delante del tanque, que es hacia donde mira la cámara
+    vec3.set(
+      emisorLluvia.posicion,
+      tanqueX - direccionEscape[0] * 8,
+      Math.max(22, tanqueY + 24),
+      tanqueZ - direccionEscape[2] * 8,
+    );
 
     sistemaParticulas.actualizar(dt);
 
@@ -1169,18 +1178,19 @@ export function iniciarJuego(canvas: HTMLCanvasElement) {
 
     raiz.renderizar();
 
-    // ─── PASADA 1b: Billboards cilíndricos ───
+    // ─── PASADA 1b: Transparencias (palmeras cilíndricas + partículas esféricas) ───
+    // Se dibujan juntas de lejos a cerca: antes de cada palmera van las partículas que quedan
+    // detrás de ella, y al final las que están delante de todas.
     orientarBillboards(posCamara);
+    sistemaParticulas.preparar(gl, view3D, posCamara);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
-    raizBillboards.renderizar();
-    gl.depthMask(true);
-
-    // ─── PASADA 1c: Sistema de Partículas (Billboards Esféricos) ───
-    gl.enable(gl.BLEND);
-    gl.depthMask(false);
-    sistemaParticulas.renderizar(gl, ff, vaoQuad, view3D, posCamara);
+    for (const b of billboards) {
+      sistemaParticulas.dibujarMasLejanas(gl, ff, b.distancia2);
+      b.nodo.renderizar();
+    }
+    sistemaParticulas.dibujarMasLejanas(gl, ff, -1);
     gl.depthMask(true);
 
     // ─── PASADA 2: Interfaz 2D (Cámara Ortográfica) ───
